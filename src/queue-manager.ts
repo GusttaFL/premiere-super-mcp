@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
@@ -60,6 +60,105 @@ function loadHardwareManifest(): HardwareProfilesManifest {
   return JSON.parse(readFileSync(manifestPath, "utf8")) as HardwareProfilesManifest;
 }
 
+const NVIDIA_SMI_TTL_MS = 8_000;
+const nvidiaSmiCache: {
+  initialized: boolean;
+  lastFetchedAt: number;
+  refreshing: boolean;
+  gpuName: string | null;
+  totalVramMb: number | null;
+  freeVramMb: number | null;
+} = {
+  initialized: false,
+  lastFetchedAt: 0,
+  refreshing: false,
+  gpuName: null,
+  totalVramMb: null,
+  freeVramMb: null,
+};
+
+function parseNvidiaSmiOutput(stdout: string): {
+  gpuName: string | null;
+  totalVramMb: number | null;
+  freeVramMb: number | null;
+} {
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    return { gpuName: null, totalVramMb: null, freeVramMb: null };
+  }
+  const firstLine = trimmed.split(/\r?\n/)[0];
+  const parts = firstLine.split(",").map((s) => s.trim());
+  if (parts.length < 3) {
+    return { gpuName: null, totalVramMb: null, freeVramMb: null };
+  }
+  const parsedTotal = Number(parts[1]);
+  const parsedFree = Number(parts[2]);
+  return {
+    gpuName: parts[0] || null,
+    totalVramMb: Number.isFinite(parsedTotal) ? parsedTotal : null,
+    freeVramMb: Number.isFinite(parsedFree) ? parsedFree : null,
+  };
+}
+
+function refreshNvidiaCacheAsync(): void {
+  if (nvidiaSmiCache.refreshing) return;
+  nvidiaSmiCache.refreshing = true;
+  try {
+    execFile(
+      "nvidia-smi",
+      ["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
+      { encoding: "utf8", timeout: 2500, windowsHide: true },
+      (err, stdout) => {
+        nvidiaSmiCache.refreshing = false;
+        nvidiaSmiCache.lastFetchedAt = Date.now();
+        if (!err && typeof stdout === "string" && stdout.trim()) {
+          const parsed = parseNvidiaSmiOutput(stdout);
+          nvidiaSmiCache.gpuName = parsed.gpuName;
+          nvidiaSmiCache.totalVramMb = parsed.totalVramMb;
+          nvidiaSmiCache.freeVramMb = parsed.freeVramMb;
+        }
+      },
+    );
+  } catch {
+    nvidiaSmiCache.refreshing = false;
+    nvidiaSmiCache.lastFetchedAt = Date.now();
+  }
+}
+
+function getCachedNvidiaTelemetry(): {
+  gpuName: string | null;
+  totalVramMb: number | null;
+  freeVramMb: number | null;
+} {
+  if (!nvidiaSmiCache.initialized) {
+    nvidiaSmiCache.initialized = true;
+    nvidiaSmiCache.lastFetchedAt = Date.now();
+    try {
+      const smi = spawnSync(
+        "nvidia-smi",
+        ["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
+        { encoding: "utf8", timeout: 2500, windowsHide: true },
+      );
+      if (smi.status === 0 && smi.stdout.trim()) {
+        const parsed = parseNvidiaSmiOutput(smi.stdout);
+        nvidiaSmiCache.gpuName = parsed.gpuName;
+        nvidiaSmiCache.totalVramMb = parsed.totalVramMb;
+        nvidiaSmiCache.freeVramMb = parsed.freeVramMb;
+      }
+    } catch {
+      // No NVIDIA GPU or nvidia-smi unavailable -> clean CPU fallback
+    }
+  } else if (Date.now() - nvidiaSmiCache.lastFetchedAt > NVIDIA_SMI_TTL_MS) {
+    refreshNvidiaCacheAsync();
+  }
+
+  return {
+    gpuName: nvidiaSmiCache.gpuName,
+    totalVramMb: nvidiaSmiCache.totalVramMb,
+    freeVramMb: nvidiaSmiCache.freeVramMb,
+  };
+}
+
 export function probeLiveHardware(): HardwareTelemetry {
   const paths = ensureWorkspacePaths();
   const cfg = loadOrCreateBridgeConfig(paths);
@@ -69,28 +168,7 @@ export function probeLiveHardware(): HardwareTelemetry {
   const totalRamMb = Math.round(os.totalmem() / (1024 * 1024));
   const cpuCores = os.cpus().length;
 
-  let gpuName: string | null = null;
-  let totalVramMb: number | null = null;
-  let freeVramMb: number | null = null;
-
-  try {
-    const smi = spawnSync(
-      "nvidia-smi",
-      ["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
-      { encoding: "utf8", timeout: 2500, windowsHide: true },
-    );
-    if (smi.status === 0 && smi.stdout.trim()) {
-      const firstLine = smi.stdout.trim().split(/\r?\n/)[0];
-      const parts = firstLine.split(",").map((s) => s.trim());
-      if (parts.length >= 3) {
-        gpuName = parts[0];
-        totalVramMb = Number(parts[1]) || null;
-        freeVramMb = Number(parts[2]) || null;
-      }
-    }
-  } catch {
-    // No NVIDIA GPU or nvidia-smi unavailable -> clean CPU fallback
-  }
+  const { gpuName, totalVramMb, freeVramMb } = getCachedNvidiaTelemetry();
 
   let resolvedProfile: Exclude<HardwareProfileName, "auto">;
   if (cfg.hardwareProfile !== "auto") {
@@ -277,27 +355,91 @@ export class LocalWorkerQueueManager {
       args: job.payload,
     });
 
+    // Strip PREMIERE_UXP_TOKEN so child Python/FFmpeg processes never inherit the bridge secret.
+    const { PREMIERE_UXP_TOKEN: _dropToken, ...safeEnv } = process.env;
     const child = spawn(pythonExe, [workerScript], {
       cwd: path.join(REPO_ROOT, "local-worker"),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       env: {
-        ...process.env,
+        ...safeEnv,
         PYTHONIOENCODING: "utf-8",
         PREMIERE_SUPER_WORKSPACE: paths.root,
       },
     });
 
-    job.kill = () => {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // Ignore
+    const killChildTree = () => {
+      if (process.platform === "win32" && typeof child.pid === "number" && child.pid > 0) {
+        try {
+          const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+            windowsHide: true,
+            stdio: "ignore",
+          });
+          killer.on("error", () => {});
+          killer.unref();
+        } catch {
+          // Ignore
+        }
+        try {
+          child.kill();
+        } catch {
+          // Ignore
+        }
+      } else {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Ignore
+        }
       }
     };
 
-    child.stdin.write(requestPayload, "utf8");
-    child.stdin.end();
+    job.kill = killChildTree;
+
+    let settled = false;
+    const timeoutMs = Math.max(30_000, Number(process.env.SUPER_JOB_TIMEOUT_MS ?? 900_000) || 900_000);
+    const jobTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      this.active.delete(job.record.id);
+      job.record.finishedAt = new Date().toISOString();
+      job.record.status = "failed";
+      job.record.error = `Job ${job.record.id} timed out after ${Math.round(timeoutMs / 1000)}s`;
+      job.record.message = job.record.error;
+      killChildTree();
+      this.recordHistory(job.record);
+      this.persistState();
+      this.pump();
+      job.reject(new Error(job.record.error));
+    }, timeoutMs);
+    jobTimer.unref?.();
+
+    const finishWithError = (errMsg: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(jobTimer);
+      this.active.delete(job.record.id);
+      job.record.finishedAt = new Date().toISOString();
+      job.record.status = "failed";
+      job.record.error = errMsg;
+      job.record.message = errMsg;
+      this.recordHistory(job.record);
+      this.persistState();
+      this.pump();
+      job.reject(new Error(errMsg));
+    };
+
+    child.stdin.on("error", () => {});
+    child.on("error", (spawnErr) => {
+      finishWithError(`Failed to spawn Python worker: ${spawnErr.message}`);
+    });
+
+    try {
+      child.stdin.write(requestPayload, "utf8");
+      child.stdin.end();
+    } catch {
+      // Handled by error/close events
+    }
 
     let stdoutBuffer = "";
     let stderrText = "";
@@ -335,6 +477,10 @@ export class LocalWorkerQueueManager {
     });
 
     child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(jobTimer);
+
       if (stdoutBuffer.trim().startsWith("RESULT:")) {
         finalJsonLine = stdoutBuffer.trim().slice("RESULT:".length);
       }
@@ -349,30 +495,34 @@ export class LocalWorkerQueueManager {
         return;
       }
 
-      if (code === 0 && finalJsonLine) {
+      if (finalJsonLine) {
         try {
-          const parsed = JSON.parse(finalJsonLine);
+          const parsed = JSON.parse(finalJsonLine) as { ok?: boolean; error?: string; data?: unknown } | null;
           if (parsed && parsed.ok === false) {
             job.record.status = "failed";
             job.record.error = parsed.error || "Local worker reported failure";
-            job.record.message = job.record.error ?? "Falha";
+            job.record.message = job.record.error;
             this.recordHistory(job.record);
             this.persistState();
             this.pump();
             job.reject(new Error(job.record.error));
             return;
           }
-          job.record.status = "completed";
-          job.record.progressPct = 100;
-          job.record.message = "Concluído (VRAM liberada)";
-          this.recordHistory(job.record);
-          this.persistState();
-          this.pump();
-          job.resolve(parsed.data ?? parsed);
-          return;
+          if (code === 0 && parsed) {
+            job.record.status = "completed";
+            job.record.progressPct = 100;
+            job.record.message = "Concluído (VRAM liberada)";
+            this.recordHistory(job.record);
+            this.persistState();
+            this.pump();
+            job.resolve(parsed.data ?? parsed);
+            return;
+          }
+          job.record.status = "failed";
+          job.record.error = parsed?.error || stderrText.trim() || `Worker exited with code ${code}`;
         } catch (err) {
           job.record.status = "failed";
-          job.record.error = `Unreadable worker output: ${(err as Error).message}`;
+          job.record.error = stderrText.trim() || `Unreadable worker output: ${(err as Error).message}`;
         }
       } else {
         job.record.status = "failed";

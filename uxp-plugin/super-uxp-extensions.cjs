@@ -72,14 +72,14 @@
 
       let alreadyHad = false;
       try {
-        alreadyHad = ppro.Transcript.hasTranscript ? Boolean(ppro.Transcript.hasTranscript(clip)) : false;
+        alreadyHad = ppro.Transcript.hasTranscript ? Boolean(await ppro.Transcript.hasTranscript(clip)) : false;
       } catch (_) {}
 
       if (!alreadyHad || (args && args.force === true)) {
         let langCode = requestedLang;
         try {
           if (typeof ppro.Transcript.querySupportedLanguages === "function") {
-            const supported = ppro.Transcript.querySupportedLanguages() || [];
+            const supported = (await ppro.Transcript.querySupportedLanguages()) || [];
             const prefix = requestedLang.slice(0, 2).toLowerCase();
             const exact = supported.find((s) => String(s.languageCode || "").toLowerCase() === requestedLang.toLowerCase());
             const partial = supported.find((s) => String(s.languageCode || "").toLowerCase().startsWith(prefix));
@@ -90,7 +90,7 @@
 
         if (
           typeof ppro.Transcript.isLanguagePackAvailable === "function" &&
-          ppro.Transcript.isLanguagePackAvailable(langCode) === false
+          (await ppro.Transcript.isLanguagePackAvailable(langCode)) === false
         ) {
           throw new Error(
             "Pacote de idioma nativo '" +

@@ -1,4 +1,5 @@
 # Pinned CUDA (NVIDIA RTX) dependencies for reproducible installs
+# Note: CUDA 12 (-cu12, required by ctranslate2/faster-whisper) and CUDA 13 (nvidia-cublas/cudnn-cu13, required by onnxruntime-gpu==1.32.0) intentionally coexist.
 anyio==4.16.0
 av==19.1.0
 click==8.5.1

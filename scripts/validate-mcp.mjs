@@ -1,12 +1,14 @@
 import { spawn, spawnSync } from "node:child_process";
-import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { readCaptionsFromSavedPrproj } from "../dist/prproj-captions.js";
-import { validateSafeLocalMediaPath } from "../dist/workspace.js";
+import { LocalWorkerQueueManager } from "../dist/queue-manager.js";
+import { dbToPremiereLevel } from "../dist/super-tools.js";
+import { loadOrCreateBridgeConfig, validateSafeLocalMediaPath } from "../dist/workspace.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -241,15 +243,72 @@ function runValidation() {
         prprojGzipBombBlocked: gzipBombBlocked,
       };
 
+      // 10. Premiere dB -> Volume Level scaling (0 dB ~= 0.17782794, +15 dB = 1.0, <= -96 dB = 0)
+      const vol0 = dbToPremiereLevel(0);
+      const premiereVolumeScaleCorrect =
+        Math.abs(vol0 - Math.pow(10, -15 / 20)) < 1e-6 &&
+        dbToPremiereLevel(15) === 1 &&
+        dbToPremiereLevel(-96) === 0;
+
+      // 11. loadOrCreateBridgeConfig skips redundant disk rewrite when unchanged
+      const cfgPath = resolveBridgeConfigPath();
+      loadOrCreateBridgeConfig();
+      const mtimeBefore = statSync(cfgPath).mtimeMs;
+      await new Promise((r) => setTimeout(r, 40));
+      loadOrCreateBridgeConfig();
+      const mtimeAfter = statSync(cfgPath).mtimeMs;
+      const bridgeConfigNoRedundantRewrite = mtimeBefore === mtimeAfter;
+
+      // 12. LocalWorkerQueueManager surfaces real structured Python error when worker exits code 1
+      let pythonErrorSurfaced = false;
+      const q = new LocalWorkerQueueManager();
+      try {
+        await q.enqueue("cpu", "unknown_task_test", {});
+      } catch (err) {
+        pythonErrorSurfaced = /Tarefa local desconhecida/.test(String(err?.message || err));
+      }
+
+      // 13. UXP plugin has zero raw NUL bytes in timeline-source-label-workflows.cjs and all *.cjs pass node --check
+      const uxpDir = path.resolve(__dirname, "..", "uxp-plugin");
+      const labelWfBuf = readFileSync(path.join(uxpDir, "timeline-source-label-workflows.cjs"));
+      const noRawNulByte = labelWfBuf.indexOf(0) === -1;
+      const uxpSyntaxOk = readdirSync(uxpDir)
+        .filter((f) => f.endsWith(".cjs"))
+        .every((f) => spawnSync(process.execPath, ["--check", path.join(uxpDir, f)], { windowsHide: true }).status === 0);
+
+      // 14. Python worker & model downloader compile cleanly
+      const pyCompileOk =
+        spawnSync(pyExe, ["-m", "py_compile", workerPy, path.resolve(__dirname, "..", "local-worker", "download_models.py")], {
+          windowsHide: true,
+        }).status === 0;
+
+      // 15. CEP panel main.js passes node --check
+      const cepSyntaxOk =
+        spawnSync(process.execPath, ["--check", path.resolve(__dirname, "..", "cep-panel", "main.js")], {
+          windowsHide: true,
+        }).status === 0;
+
+      const functionalChecks = {
+        premiereVolumeScaleCorrect,
+        bridgeConfigNoRedundantRewrite,
+        pythonErrorSurfaced,
+        noRawNulByte,
+        uxpSyntaxOk,
+        pyCompileOk,
+        cepSyntaxOk,
+      };
+
       const allSecurityPassed = Object.values(securityChecks).every(Boolean);
+      const allFunctionalPassed = Object.values(functionalChecks).every(Boolean);
 
       resolve({
-        ok: allSecurityPassed && !hasUnsafe && superTools.length === 11,
+        ok: allSecurityPassed && allFunctionalPassed && !hasUnsafe && superTools.length === 11,
         totalToolsRegistered: tools.length,
         unsafeScriptDisabledByDefault: !hasUnsafe,
         uxpToolsRegistered: hasUxp,
         superToolsCount: superTools.length,
         securityChecks,
+        functionalChecks,
       });
     })().catch((e) => {
       clearTimeout(timeout);

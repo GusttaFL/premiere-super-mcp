@@ -12,13 +12,17 @@ const IGNORED_DIRS = new Set(["node_modules", "dist", ".venv", ".git", ".runtime
 const BINARY_EXTS = new Set([".onnx", ".pt", ".pth", ".bin", ".safetensors", ".mp4", ".mov", ".wav", ".prproj", ".pfx", ".p12"]);
 
 const currentUsername = os.userInfo().username;
-const usernameRegex = currentUsername.length >= 3 ? new RegExp(`\\\\Users\\\\${currentUsername}\\b|/Users/${currentUsername}\\b`, "i") : null;
+const escapedUsername = currentUsername.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const usernameRegex = currentUsername.length >= 3 ? new RegExp(`\\\\Users\\\\${escapedUsername}\\b|/Users/${escapedUsername}\\b`, "i") : null;
 
 const SECRET_PATTERNS = [
   { name: "Windows Personal User Path", regex: /[A-Za-z]:\\Users\\[A-Za-z0-9._ -]+\\/i },
   { name: "macOS Personal User Path", regex: /\/Users\/[A-Za-z0-9._-]+\// },
   { name: "GitHub Token", regex: /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/ },
-  { name: "OpenAI / Generic sk- Key", regex: /\bsk-[A-Za-z0-9]{20,}\b/ },
+  { name: "OpenAI / Anthropic / Generic sk- Key", regex: /\bsk-[A-Za-z0-9_-]{20,}\b/ },
+  { name: "Google API Key", regex: /\bAIza[0-9A-Za-z_-]{30,}\b/ },
+  { name: "AWS Access Key", regex: /\bAKIA[0-9A-Z]{16}\b/ },
+  { name: "HuggingFace Token", regex: /\bhf_[A-Za-z0-9]{20,}\b/ },
   { name: "Private Key Block", regex: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/ },
 ];
 

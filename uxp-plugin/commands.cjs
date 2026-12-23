@@ -878,7 +878,7 @@
       const method = format === "otio" ? "exportAsOpenTimelineIO" : "exportAsFinalCutProXML";
       if (!ppro.ProjectConverter || typeof ppro.ProjectConverter[method] !== "function") throw commandError("UXP_COMMAND_UNAVAILABLE", "Requested interchange format " + format + " is unavailable in this Premiere build");
       const suppressUI = optionalBoolean(args.suppressUI, true, "suppressUI");
-      const outputFilePath = await allowedPath(args.outputFilePath, "outputFilePath", "file");
+      const outputFilePath = await allowedWritePath(args.outputFilePath, "outputFilePath");
       const context = await activeContext(false);
       const exported = await ppro.ProjectConverter[method](context.sequence, outputFilePath, suppressUI);
       if (!exported) throw commandError("UXP_VERIFICATION_FAILED", "Premiere did not confirm the interchange export");
@@ -886,7 +886,7 @@
     }
     async function exportAaf(args) {
       const input = validateAafArgs(args);
-      input.outputFilePath = await allowedPath(input.outputFilePath, "outputFilePath", "file");
+      input.outputFilePath = await allowedWritePath(input.outputFilePath, "outputFilePath");
       if (input.options.videoMixdownPresetPath != null) {
         input.options.videoMixdownPresetPath = await allowedPath(input.options.videoMixdownPresetPath, "videoMixdownPresetPath", "file");
       }
@@ -1827,6 +1827,17 @@
       return workspace && typeof workspace.assertPathAllowed === "function"
         ? await workspace.assertPathAllowed(path, { label, kind })
         : path;
+    }
+    async function allowedWritePath(value, label) {
+      const path = requiredString(value, label);
+      if (workspace && typeof workspace.assertWriteTargetAllowed === "function") {
+        const target = await workspace.assertWriteTargetAllowed(path, { label });
+        if (!target || typeof target.path !== "string") {
+          throw commandError("UXP_CANONICAL_PATH_UNAVAILABLE", "The workspace broker did not return a verified write target");
+        }
+        return target.path;
+      }
+      return allowedPath(path, label, "file");
     }
     function canExportFrame() { return !!(ppro.Exporter && typeof ppro.Exporter.exportSequenceFrame === "function"); }
     function canLiftSelection() {

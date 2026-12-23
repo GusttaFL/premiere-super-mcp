@@ -169,8 +169,9 @@ export function writeJsonAtomic(filePath: string, payload: unknown): void {
 }
 
 export function loadOrCreateBridgeConfig(paths = ensureWorkspacePaths()): BridgeRuntimeConfig {
+  const fileExisted = existsSync(paths.bridgeConfigFile);
   let existing: Partial<BridgeRuntimeConfig> = {};
-  if (existsSync(paths.bridgeConfigFile)) {
+  if (fileExisted) {
     try {
       existing = JSON.parse(readFileSync(paths.bridgeConfigFile, "utf8"));
     } catch {
@@ -212,6 +213,33 @@ export function loadOrCreateBridgeConfig(paths = ensureWorkspacePaths()): Bridge
       ? "example-reels-dinamico"
       : trySanitizeOptionalProfileId(existing.activeClientProfile, null);
 
+  const persistedUxpPort = hasEnvPort
+    ? (typeof existing.uxpPort === "number" && existing.uxpPort > 0 ? existing.uxpPort : 7777)
+    : uxpPort;
+  const persistedControlPort = hasEnvPort
+    ? (typeof existing.controlPort === "number" && existing.controlPort > 0 ? existing.controlPort : 7778)
+    : controlPort;
+
+  const defaultLanguage = process.env.SUPER_DEFAULT_LANGUAGE?.trim() || existing.defaultLanguage || "pt-BR";
+  const whisperModel = process.env.SUPER_WHISPER_MODEL?.trim() || existing.whisperModel || "auto";
+
+  const changed =
+    !fileExisted ||
+    existing.schemaVersion !== 1 ||
+    existing.uxpPort !== persistedUxpPort ||
+    existing.controlPort !== persistedControlPort ||
+    existing.uxpToken !== token ||
+    existing.cepTempDir !== paths.cepTempDir ||
+    existing.workspaceDir !== paths.root ||
+    existing.hardwareProfile !== hardwareProfile ||
+    existing.activeClientProfile !== activeClientProfile ||
+    existing.defaultLanguage !== defaultLanguage ||
+    existing.whisperModel !== whisperModel;
+
+  const updatedAt = changed
+    ? new Date().toISOString()
+    : (typeof existing.updatedAt === "string" && existing.updatedAt ? existing.updatedAt : new Date().toISOString());
+
   const config: BridgeRuntimeConfig = {
     schemaVersion: 1,
     uxpPort,
@@ -221,18 +249,19 @@ export function loadOrCreateBridgeConfig(paths = ensureWorkspacePaths()): Bridge
     workspaceDir: paths.root,
     hardwareProfile,
     activeClientProfile,
-    defaultLanguage: process.env.SUPER_DEFAULT_LANGUAGE?.trim() || existing.defaultLanguage || "pt-BR",
-    whisperModel: process.env.SUPER_WHISPER_MODEL?.trim() || existing.whisperModel || "auto",
-    updatedAt: new Date().toISOString(),
+    defaultLanguage,
+    whisperModel,
+    updatedAt,
   };
 
-  const persistedConfig: BridgeRuntimeConfig = {
-    ...config,
-    uxpPort: hasEnvPort ? (typeof existing.uxpPort === "number" && existing.uxpPort > 0 ? existing.uxpPort : 7777) : config.uxpPort,
-    controlPort: hasEnvPort ? (typeof existing.controlPort === "number" && existing.controlPort > 0 ? existing.controlPort : 7778) : config.controlPort,
-  };
-
-  writeJsonAtomic(paths.bridgeConfigFile, persistedConfig);
+  if (changed) {
+    const persistedConfig: BridgeRuntimeConfig = {
+      ...config,
+      uxpPort: persistedUxpPort,
+      controlPort: persistedControlPort,
+    };
+    writeJsonAtomic(paths.bridgeConfigFile, persistedConfig);
+  }
   return config;
 }
 

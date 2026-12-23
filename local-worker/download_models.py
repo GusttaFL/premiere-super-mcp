@@ -6,6 +6,8 @@ import urllib.request
 from pathlib import Path
 
 
+ALLOWED_WHISPER_MODELS = {"tiny", "base", "small", "medium", "large-v3-turbo"}
+
 MODELS = [
     {
         "name": "rvm_mobilenetv3_fp32.onnx",
@@ -116,6 +118,10 @@ def main() -> int:
         download_and_verify_file(entry["url"], models_dir / entry["name"], entry["sha256"])
 
     whisper_model = os.environ.get("SUPER_PREWARM_WHISPER", "small").strip() or "small"
+    if whisper_model not in ALLOWED_WHISPER_MODELS:
+        raise ValueError(
+            f"SUPER_PREWARM_WHISPER inválido: '{whisper_model}'. Permitidos: {sorted(ALLOWED_WHISPER_MODELS)}"
+        )
     print(f"[WHISPER] Verificando modelo local faster-whisper '{whisper_model}'...")
     from faster_whisper.utils import download_model
 

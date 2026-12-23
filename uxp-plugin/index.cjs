@@ -238,7 +238,7 @@ async function findProjectItem(project, args) {
     const children = await folder.getItems();
     for (let i = 0; i < children.length; i += 1) {
       const item = children[i];
-      const itemId = typeof item.getId === "function" ? String(item.getId()) : "";
+      const itemId = typeof item.getId === "function" ? String(await item.getId()) : "";
       const candidate = TranscriptSupport.matchingClipCandidate(
         item, itemId, wantedId, wantedName, castClipProjectItem
       );
@@ -455,15 +455,16 @@ function connect() {
   const configuredUrl = document.getElementById("bridge-url").value;
   const token = document.getElementById("bridge-token").value.trim();
   let url;
+  let wsUrl;
   try {
     url = WorkspaceSupport.validateLoopbackBridgeUrl(configuredUrl);
     if (token) url.searchParams.set("token", token);
-    url = url.toString();
+    wsUrl = url.toString();
   } catch (_) {
     return scheduleReconnect("Invalid bridge URL");
   }
   setStatus("Connecting to " + url.origin + url.pathname);
-  try { socket = new WebSocket(url); } catch (e) { return scheduleReconnect(e.message); }
+  try { socket = new WebSocket(wsUrl); } catch (e) { return scheduleReconnect(e.message); }
   socket.onopen = async () => {
     persistBridgeSession(configuredUrl, token);
     setStatus("Connected");

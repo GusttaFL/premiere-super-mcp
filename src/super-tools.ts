@@ -46,6 +46,16 @@ function jsonReply(payload: unknown, isError = false) {
   };
 }
 
+/**
+ * Premiere Pro ExtendScript maps Audio Volume -> Level non-linearly:
+ * +15 dB = 1.0, 0 dB = 10^(-15/20) ~= 0.17782794, silence (<= -96 dB) = 0.
+ */
+export function dbToPremiereLevel(db: number): number {
+  if (!Number.isFinite(db) || db <= -96) return 0;
+  const clampedDb = Math.min(15, db);
+  return Math.pow(10, (clampedDb - 15) / 20);
+}
+
 interface WordToken {
   text: string;
   start: number;
@@ -739,34 +749,62 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
         // Rebuild clean tightly-cut sequence or replace clip cleanly on a cloned/active sequence
         const segmentsJson = JSON.stringify(silenceJob.keepSegments);
         const itemEsc = escapeForExtendScript(clip.projectItemId);
+        const clipNodeEsc = escapeForExtendScript(clip.nodeId);
         const cutRes = await sendCommand(
           buildScript(`
             var seq = app.project.activeSequence;
             if (!seq) return __error("Nenhuma sequência ativa.");
             var backupName = null;
             if (${args.create_backup_sequence ? "true" : "false"}) {
-              var cloned = seq.clone();
-              if (cloned) {
-                backupName = String(seq.name) + " [Backup pre-AutoCut]";
-                cloned.name = backupName;
+              var beforeSeqs = {};
+              for (var s = 0; s < app.project.sequences.numSequences; s++) {
+                var sObj = app.project.sequences[s];
+                var sKey = String((sObj && sObj.sequenceID) ? sObj.sequenceID : (sObj ? sObj.name : s));
+                beforeSeqs[sKey] = true;
+              }
+              var okClone = seq.clone();
+              if (okClone) {
+                var clonedSeq = null;
+                for (var s2 = 0; s2 < app.project.sequences.numSequences; s2++) {
+                  var candSeq = app.project.sequences[s2];
+                  var candKey = String((candSeq && candSeq.sequenceID) ? candSeq.sequenceID : (candSeq ? candSeq.name : s2));
+                  if (!beforeSeqs[candKey]) {
+                    clonedSeq = candSeq;
+                    break;
+                  }
+                }
+                if (clonedSeq) {
+                  backupName = String(seq.name) + " [Backup pre-AutoCut]";
+                  clonedSeq.name = backupName;
+                }
               }
             }
 
             var item = __findProjectItem("${itemEsc}");
             if (!item) return __error("ProjectItem original não encontrado para montagem dos cortes.");
 
-            // Remove original clip range & assemble kept source sub-ranges contiguously
+            // Remove original clip range (located by nodeId) & assemble kept source sub-ranges contiguously
             var vTrack = seq.videoTracks[${clip.videoTrackIndex}];
             var aTrack = seq.audioTracks.numTracks > ${clip.videoTrackIndex} ? seq.audioTracks[${clip.videoTrackIndex}] : seq.audioTracks[0];
-            var origClip = vTrack.clips[${clip.clipIndex}];
-            if (origClip && origClip.remove) {
-              origClip.remove(false, true);
+            var origClip = null;
+            for (var vc = 0; vc < vTrack.clips.numItems; vc++) {
+              if (String(vTrack.clips[vc].nodeId) === "${clipNodeEsc}") {
+                origClip = vTrack.clips[vc];
+                break;
+              }
             }
-            // Also remove matching linked audio clip at exact same start time if present
+            if (!origClip) return __error("Clipe original não encontrado na faixa de vídeo para aplicar Auto-Cut.");
+            origClip.remove(false, true);
+            // Also remove matching linked audio clip (same projectItem and start time) if present
             if (aTrack) {
               for (var a = aTrack.clips.numItems - 1; a >= 0; a--) {
                 var ac = aTrack.clips[a];
-                if (Math.abs(__ticksToSeconds(ac.start.ticks) - ${clip.timelineStartSeconds}) < 0.05) {
+                if (
+                  ac &&
+                  ac.projectItem &&
+                  String(ac.projectItem.nodeId) === "${itemEsc}" &&
+                  Math.abs(__ticksToSeconds(ac.start.ticks) - ${clip.timelineStartSeconds}) < 0.05
+                ) {
                   try { ac.remove(false, true); } catch (e) {}
                 }
               }
@@ -872,14 +910,20 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
         // Apply gain adjustment + optional music ducking keyframes
         const intervalsJson = JSON.stringify(audioJob.speechIntervals);
         const musicTrack = args.music_audio_track_index !== undefined ? args.music_audio_track_index : -1;
-        // Premiere Volume Level uses linear amplitude multiplier (1.0 = 0 dB, 10^(dB/20))
-        const dialogueLinear = Math.min(3.98, Math.max(0.05, Math.pow(10, audioJob.recommendedGainDb / 20)));
-        const duckLinear = Math.min(1.0, Math.max(0.01, Math.pow(10, duckingDb / 20)));
+        // Premiere Volume Level maps +15 dB = 1.0 and 0 dB = 10^(-15/20) ~= 0.17782794
+        const dialogueLevel = dbToPremiereLevel(audioJob.recommendedGainDb);
+        const musicBaseLevel = dbToPremiereLevel(0);
+        const musicDuckLevel = dbToPremiereLevel(duckingDb);
 
         const applyRes = await sendCommand(
           buildScript(`
             var seq = app.project.activeSequence;
-            var dClip = seq.audioTracks[${args.dialogue_audio_track_index}].clips[${args.dialogue_clip_index}];
+            if (!seq) return __error("Nenhuma sequência ativa.");
+            if (${args.dialogue_audio_track_index} >= seq.audioTracks.numTracks) return __error("Faixa de áudio de diálogo inválida.");
+            var dTrack = seq.audioTracks[${args.dialogue_audio_track_index}];
+            if (!dTrack || ${args.dialogue_clip_index} >= dTrack.clips.numItems) return __error("Clipe de diálogo não encontrado.");
+            var dClip = dTrack.clips[${args.dialogue_clip_index}];
+            if (!dClip) return __error("Clipe de diálogo inválido.");
             var gainApplied = false;
             for (var i = 0; i < dClip.components.numItems; i++) {
               var comp = dClip.components[i];
@@ -888,7 +932,7 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
                   var prop = comp.properties[p];
                   var pn = String(prop.displayName).toLowerCase();
                   if (p === 1 || pn === "level" || pn === "nível" || pn === "nivel") {
-                    prop.setValue(${dialogueLinear}, true);
+                    prop.setValue(${dialogueLevel}, true);
                     gainApplied = true;
                   }
                 }
@@ -921,10 +965,10 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
                   var k3 = mIn + Math.min(mEnd - mStart, tlB - mStart);
                   var k4 = mIn + Math.min(mEnd - mStart, tlB - mStart + 0.25);
                   try {
-                    lvl.addKey(k1); lvl.setValueAtKey(k1, 0.25, true);
-                    lvl.addKey(k2); lvl.setValueAtKey(k2, ${duckLinear * 0.25}, true);
-                    lvl.addKey(k3); lvl.setValueAtKey(k3, ${duckLinear * 0.25}, true);
-                    lvl.addKey(k4); lvl.setValueAtKey(k4, 0.25, true);
+                    lvl.addKey(k1); lvl.setValueAtKey(k1, ${musicBaseLevel}, true);
+                    lvl.addKey(k2); lvl.setValueAtKey(k2, ${musicDuckLevel}, true);
+                    lvl.addKey(k3); lvl.setValueAtKey(k3, ${musicDuckLevel}, true);
+                    lvl.addKey(k4); lvl.setValueAtKey(k4, ${musicBaseLevel}, true);
                     duckKeyframes += 4;
                   } catch (ke) {}
                 }
@@ -934,6 +978,10 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
           `),
           ctx.bridgeOptions,
         );
+
+        if (!applyRes.success) {
+          throw new Error(applyRes.error || "Falha ao aplicar ganho/ducking no Premiere.");
+        }
 
         return jsonReply({
           ok: true,
@@ -1149,20 +1197,46 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
         });
 
         const outEsc = escapeForExtendScript(retimeJob.outputPath);
+        const clipNodeEsc = escapeForExtendScript(clip.nodeId);
         const repRes = await sendCommand(
           buildScript(`
             var seq = app.project.activeSequence;
+            if (!seq) return __error("Nenhuma sequência ativa.");
             var root = app.project.rootItem;
+            var beforeIds = {};
+            for (var b = 0; b < root.children.numItems; b++) {
+              beforeIds[String(root.children[b].nodeId)] = true;
+            }
             app.project.importFiles(["${outEsc}"], true, root, false);
-            var imported = root.children[root.children.numItems - 1];
+            var imported = null;
+            for (var m = 0; m < root.children.numItems; m++) {
+              var cand = root.children[m];
+              if (cand && !beforeIds[String(cand.nodeId)]) {
+                imported = cand;
+                break;
+              }
+            }
+            if (!imported) return __error("Falha ao importar o clipe retimed no Premiere.");
+
             var vTrack = seq.videoTracks[${clip.videoTrackIndex}];
-            var orig = vTrack.clips[${clip.clipIndex}];
-            if (orig && orig.remove) orig.remove(false, true);
+            var orig = null;
+            for (var c = 0; c < vTrack.clips.numItems; c++) {
+              if (String(vTrack.clips[c].nodeId) === "${clipNodeEsc}") {
+                orig = vTrack.clips[c];
+                break;
+              }
+            }
+            if (!orig) return __error("Clipe original não encontrado na timeline para substituição.");
+            orig.remove(false, true);
             vTrack.overwriteClip(imported, ${clip.timelineStartSeconds});
             return __result({ replacedWith: String(imported.name) });
           `),
           ctx.bridgeOptions,
         );
+
+        if (!repRes.success) {
+          throw new Error(repRes.error || "Falha ao substituir o clipe retimed na timeline.");
+        }
 
         return jsonReply({
           ok: true,

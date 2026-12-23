@@ -1,4 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
+import path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { validateSafeLocalMediaPath } from "./workspace.js";
 
@@ -75,6 +76,9 @@ export function readCaptionsFromSavedPrproj(prprojPath: string): PrprojCaptionRe
   try {
     safePath = validateSafeLocalMediaPath(prprojPath);
   } catch {
+    return null;
+  }
+  if (path.extname(safePath).toLowerCase() !== ".prproj") {
     return null;
   }
 

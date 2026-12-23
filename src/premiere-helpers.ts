@@ -333,41 +333,49 @@ export async function importMatteAndApplyTrackMatteKey(
       }
       if (!matteItem) return __error("Falha ao importar o arquivo Alpha Matte no Premiere.");
 
-      // Ensure track above exists
+      // Ensure track above exists — never overwrite the original clip's own track!
       var matteTrackIdx = ${targetMatteTrack};
       if (matteTrackIdx >= seq.videoTracks.numTracks && qeSeq && typeof qeSeq.addTracks === "function") {
         qeSeq.addTracks(1, seq.videoTracks.numTracks, 0, 0);
       }
       if (matteTrackIdx >= seq.videoTracks.numTracks) {
-        matteTrackIdx = seq.videoTracks.numTracks - 1;
+        return __error("Crie uma faixa de vídeo acima do clipe para receber o Alpha Matte (o Premiere não criou a faixa automaticamente).");
       }
 
       var matteTrack = seq.videoTracks[matteTrackIdx];
       matteTrack.overwriteClip(matteItem, ${clip.timelineStartSeconds});
 
-      // Locate original clip & apply Track Matte Key via QE
+      // Locate original clip by nodeId & apply Track Matte Key via QE matching start.ticks
       var origClip = null;
       var vClips = seq.videoTracks[${clip.videoTrackIndex}].clips;
-      var origClipIdx = -1;
       for (var c = 0; c < vClips.numItems; c++) {
         if (String(vClips[c].nodeId) === "${clipNodeEsc}") {
           origClip = vClips[c];
-          origClipIdx = c;
           break;
         }
       }
 
       var effectApplied = false;
       var effectConfigured = false;
-      if (qeSeq && origClipIdx >= 0) {
+      if (qeSeq && origClip) {
         try {
           var qeTrack = qeSeq.getVideoTrackAt(${clip.videoTrackIndex});
-          var qeClip = qeTrack.getItemAt(origClipIdx);
-          var fx = qe.project.getVideoEffectByName("Track Matte Key");
-          if (!fx || !fx.name) fx = qe.project.getVideoEffectByName("Chave de fosco de controle");
-          if (fx) {
-            qeClip.addVideoEffect(fx);
-            effectApplied = true;
+          var qeClip = null;
+          var targetStartTicks = String(origClip.start.ticks);
+          for (var q = 0; q < qeTrack.numItems; q++) {
+            var candQe = qeTrack.getItemAt(q);
+            if (candQe && String(candQe.type) !== "Empty" && candQe.start && String(candQe.start.ticks) === targetStartTicks) {
+              qeClip = candQe;
+              break;
+            }
+          }
+          if (qeClip) {
+            var fx = qe.project.getVideoEffectByName("Track Matte Key");
+            if (!fx || !fx.name) fx = qe.project.getVideoEffectByName("Chave de fosco de controle");
+            if (fx) {
+              qeClip.addVideoEffect(fx);
+              effectApplied = true;
+            }
           }
         } catch (fxErr) {}
       }

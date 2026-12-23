@@ -206,7 +206,7 @@
     var started = Date.now();
     var busyOwned = false;
     var busyTimer = setInterval(function () {
-      if (writeResponse(busyPath, '{"id":"' + id + '","elapsedMs":' + (Date.now() - started) + "}")) {
+      if (writeResponse(busyPath, JSON.stringify({ id: id, elapsedMs: Date.now() - started }))) {
         busyOwned = true;
       }
     }, 2000);
@@ -231,7 +231,7 @@
           });
         }
       } catch (_) {
-        if (raw && (raw.indexOf("Error") === 0 || /^EvalScript error/i.test(raw))) {
+        if (raw && /(?:^(?:EvalScript error|Error|TypeError|ReferenceError|SyntaxError|RangeError|URIError)\b)/i.test(raw)) {
           isErr = true;
           payload = JSON.stringify({ success: false, error: String(raw) });
         } else {
@@ -479,7 +479,7 @@
     var target = map[kind] || workspaceDir;
     try {
       fs.mkdirSync(target, { recursive: true });
-      var cmd = os.platform() === "win32" ? "explorer.exe" : "open";
+      var cmd = os.platform() === "win32" ? "explorer.exe" : os.platform() === "darwin" ? "open" : "xdg-open";
       var child = childProcess.spawn(cmd, [target], { detached: true, stdio: "ignore" });
       child.unref();
     } catch (e) {
@@ -515,6 +515,7 @@
     var toggleBtn = document.getElementById("btnToggleBridge");
     if (toggleBtn) {
       toggleBtn.addEventListener("click", function () {
+        commandInFlight = false;
         startBridge();
       });
     }

@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -77,6 +78,113 @@ def validate_local_media_path(raw_path: Any) -> str:
     return p_str
 
 
+def _safe_float(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s.upper() == "N/A":
+        return None
+    try:
+        f = float(s)
+        return f if math.isfinite(f) else None
+    except ValueError:
+        return None
+
+
+def _parse_frame_rate(rate_str: Any) -> Optional[float]:
+    if rate_str is None:
+        return None
+    s = str(rate_str).strip()
+    if not s or s.upper() == "N/A":
+        return None
+    if "/" in s:
+        num_s, den_s = s.split("/", 1)
+        num = _safe_float(num_s)
+        den = _safe_float(den_s)
+        if num is None or den is None or den <= 0.0 or num <= 0.0:
+            return None
+        return num / den
+    val = _safe_float(s)
+    return val if (val is not None and val > 0.0) else None
+
+
+def _start_stderr_drain(proc: subprocess.Popen) -> Tuple[List[str], Optional[threading.Thread]]:
+    chunks: List[str] = []
+    if proc.stderr is None:
+        return chunks, None
+
+    def _drain() -> None:
+        total = 0
+        try:
+            assert proc.stderr is not None
+            while True:
+                data = proc.stderr.read(4096)
+                if not data:
+                    break
+                text = data.decode("utf-8", errors="replace") if isinstance(data, (bytes, bytearray)) else str(data)
+                if total < 16_384:
+                    chunks.append(text[: 16_384 - total])
+                    total += len(text)
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_drain, daemon=True)
+    t.start()
+    return chunks, t
+
+
+def probe_media_duration(media_path: str) -> float:
+    safe_path = validate_local_media_path(media_path)
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "json",
+        "-i",
+        safe_path,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    info = json.loads(res.stdout)
+    dur = _safe_float(info.get("format", {}).get("duration"))
+    return dur if (dur is not None and dur > 0.0) else 0.0
+
+
+def probe_audio_stream(media_path: str) -> Tuple[bool, int]:
+    safe_path = validate_local_media_path(media_path)
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-select_streams",
+        "a:0",
+        "-show_entries",
+        "stream=codec_type,sample_rate",
+        "-of",
+        "json",
+        "-i",
+        safe_path,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        return False, 48000
+    try:
+        info = json.loads(res.stdout)
+    except Exception:
+        return False, 48000
+    streams = info.get("streams") or []
+    if not streams:
+        return False, 48000
+    sr = _safe_float(streams[0].get("sample_rate"))
+    return True, int(sr) if (sr is not None and sr > 0) else 48000
+
+
 def probe_video_stream(media_path: str) -> Tuple[int, int, float, float]:
     safe_path = validate_local_media_path(media_path)
     cmd = [
@@ -88,7 +196,7 @@ def probe_video_stream(media_path: str) -> Tuple[int, int, float, float]:
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=width,height,r_frame_rate,duration:format=duration",
+        "stream=width,height,r_frame_rate,avg_frame_rate,duration:format=duration",
         "-of",
         "json",
         "-i",
@@ -100,15 +208,12 @@ def probe_video_stream(media_path: str) -> Tuple[int, int, float, float]:
     if not streams:
         raise RuntimeError("Nenhuma stream de vídeo encontrada no arquivo.")
     st = streams[0]
-    w = int(st.get("width") or 1920)
-    h = int(st.get("height") or 1080)
-    rate_str = str(st.get("r_frame_rate") or "30/1")
-    if "/" in rate_str:
-        num, den = rate_str.split("/", 1)
-        fps = float(num) / max(1.0, float(den))
-    else:
-        fps = float(rate_str)
-    dur = float(st.get("duration") or info.get("format", {}).get("duration") or 0.0)
+    w = int(_safe_float(st.get("width")) or 1920)
+    h = int(_safe_float(st.get("height")) or 1080)
+    fps = _parse_frame_rate(st.get("r_frame_rate")) or _parse_frame_rate(st.get("avg_frame_rate")) or 30.0
+    dur = _safe_float(st.get("duration"))
+    if dur is None or dur <= 0.0:
+        dur = _safe_float(info.get("format", {}).get("duration")) or 0.0
     return w, h, fps, dur
 
 
@@ -252,7 +357,7 @@ def task_ai_mask(req: Dict[str, Any]) -> Dict[str, Any]:
         "-i",
         media_path,
         "-vf",
-        f"scale={proc_w}:{proc_h}",
+        f"fps={fps:.6f},scale={proc_w}:{proc_h}",
         "-pix_fmt",
         "rgb24",
         "-f",
@@ -293,7 +398,9 @@ def task_ai_mask(req: Dict[str, Any]) -> Dict[str, Any]:
 
     encoder_used = preferred_enc
     enc_proc = open_encoder(encoder_used)
+    enc_stderr, enc_thread = _start_stderr_drain(enc_proc)
     dec_proc = subprocess.Popen(decode_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    dec_stderr, dec_thread = _start_stderr_drain(dec_proc)
 
     frame_bytes = proc_w * proc_h * 3
     region_weight = build_region_weight_mask(proc_h, proc_h if proc_w == proc_h else proc_w, region_hint)
@@ -358,9 +465,17 @@ def task_ai_mask(req: Dict[str, Any]) -> Dict[str, Any]:
             except BrokenPipeError:
                 # NVENC fallback to libx264 on first frame if GPU encoder session refused
                 if encoder_used == "h264_nvenc" and frames_done == 0:
+                    if enc_proc.stdin:
+                        try:
+                            enc_proc.stdin.close()
+                        except Exception:
+                            pass
                     enc_proc.wait()
+                    if enc_thread:
+                        enc_thread.join(timeout=2.0)
                     encoder_used = "libx264"
                     enc_proc = open_encoder(encoder_used)
+                    enc_stderr, enc_thread = _start_stderr_drain(enc_proc)
                     assert enc_proc.stdin is not None
                     enc_proc.stdin.write(alpha_u8.tobytes())
                 else:
@@ -373,16 +488,24 @@ def task_ai_mask(req: Dict[str, Any]) -> Dict[str, Any]:
     finally:
         if dec_proc.stdout:
             dec_proc.stdout.close()
-        dec_proc.wait()
+        dec_rc = dec_proc.wait()
+        if dec_thread:
+            dec_thread.join(timeout=5.0)
         if enc_proc.stdin:
             try:
                 enc_proc.stdin.close()
             except Exception:
                 pass
-        enc_proc.wait()
+        enc_rc = enc_proc.wait()
+        if enc_thread:
+            enc_thread.join(timeout=5.0)
         del session
         gc.collect()
 
+    if dec_rc != 0:
+        raise RuntimeError(f"FFmpeg decode falhou na máscara IA: {''.join(dec_stderr).strip() or dec_rc}")
+    if enc_rc != 0:
+        raise RuntimeError(f"FFmpeg encode falhou na máscara IA: {''.join(enc_stderr).strip() or enc_rc}")
     if frames_done == 0 or not out_path.exists():
         raise RuntimeError("Nenhum frame foi processado ao gerar a máscara IA.")
 
@@ -536,7 +659,12 @@ def task_face_reframe(req: Dict[str, Any]) -> Dict[str, Any]:
     aspect_map = {"9:16": 9.0 / 16.0, "4:5": 4.0 / 5.0, "1:1": 1.0}
     tgt_ratio = aspect_map.get(target_aspect, 9.0 / 16.0)
     src_ratio = float(orig_w) / max(1.0, float(orig_h))
-    recommended_scale = round(max(100.0, (src_ratio / tgt_ratio) * 100.0 * 1.02), 1)
+    seq_w = _safe_float(args.get("seqWidth"))
+    seq_h = _safe_float(args.get("seqHeight"))
+    if seq_w is not None and seq_w > 0 and seq_h is not None and seq_h > 0:
+        recommended_scale = round(max(25.0, min(400.0, max(seq_w / float(orig_w), seq_h / float(orig_h)) * 100.0 * 1.02)), 1)
+    else:
+        recommended_scale = round(max(100.0, math.sqrt(max(1.0, src_ratio / tgt_ratio)) * 100.0 * 1.02), 1)
 
     det_w = 640
     det_h = max(180, int(round(orig_h * (640.0 / orig_w) / 2.0) * 2))
@@ -568,6 +696,7 @@ def task_face_reframe(req: Dict[str, Any]) -> Dict[str, Any]:
         "pipe:1",
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc_stderr, proc_thread = _start_stderr_drain(proc)
     frame_bytes = det_w * det_h * 3
 
     xs: List[Optional[float]] = []
@@ -596,7 +725,11 @@ def task_face_reframe(req: Dict[str, Any]) -> Dict[str, Any]:
     finally:
         if proc.stdout:
             proc.stdout.close()
-        proc.wait()
+        proc_rc = proc.wait()
+        if proc_thread:
+            proc_thread.join(timeout=5.0)
+    if proc_rc != 0:
+        raise RuntimeError(f"FFmpeg falhou no face_reframe: {''.join(proc_stderr).strip() or proc_rc}")
 
     n = len(xs)
     if n == 0:
@@ -660,7 +793,7 @@ def task_silence_cut_segments(req: Dict[str, Any]) -> Dict[str, Any]:
     fps = float(args.get("fps") or 30.0)
 
     if end_s <= start_s:
-        _, _, _, end_s = probe_video_stream(media_path)
+        end_s = probe_media_duration(media_path)
 
     cmd = [
         "ffmpeg",
@@ -669,27 +802,39 @@ def task_silence_cut_segments(req: Dict[str, Any]) -> Dict[str, Any]:
         "file,pipe",
         "-ss",
         f"{start_s:.4f}",
-        "-to",
-        f"{end_s:.4f}",
+        *(["-to", f"{end_s:.4f}"] if end_s > start_s else []),
         "-i",
         media_path,
         "-af",
-        f"silencedetect=noise={noise_db}dB:d={min_sil}",
+        f"asetpts=PTS-STARTPTS,silencedetect=noise={noise_db}dB:d={min_sil}",
         "-f",
         "null",
         "-",
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or f"FFmpeg silencedetect falhou (code {res.returncode})")
     log = res.stderr or ""
 
-    starts = [float(m.group(1)) for m in re.finditer(r"silence_start:\s*([0-9.]+)", log)]
-    ends = [float(m.group(1)) for m in re.finditer(r"silence_end:\s*([0-9.]+)", log)]
-
+    total_rel = max(0.0, end_s - start_s)
     silences: List[Tuple[float, float]] = []
-    for i, s in enumerate(starts):
-        e = ends[i] if i < len(ends) else (end_s - start_s)
-        cs = max(0.0, s + pad)
-        ce = min(end_s - start_s, e - pad)
+    open_start: Optional[float] = None
+    for line in log.splitlines():
+        ms = re.search(r"silence_start:\s*(-?[0-9]+(?:\.[0-9]+)?)", line)
+        if ms:
+            open_start = max(0.0, float(ms.group(1)))
+            continue
+        me = re.search(r"silence_end:\s*(-?[0-9]+(?:\.[0-9]+)?)", line)
+        if me and open_start is not None:
+            e = max(0.0, float(me.group(1)))
+            cs = max(0.0, open_start + pad)
+            ce = min(total_rel if total_rel > 0 else e, e - pad)
+            if ce - cs >= 0.12:
+                silences.append((cs, ce))
+            open_start = None
+    if open_start is not None and total_rel > open_start:
+        cs = max(0.0, open_start + pad)
+        ce = total_rel - pad
         if ce - cs >= 0.12:
             silences.append((cs, ce))
 
@@ -699,7 +844,6 @@ def task_silence_cut_segments(req: Dict[str, Any]) -> Dict[str, Any]:
     keep: List[Dict[str, float]] = []
     cursor = 0.0
     saved = 0.0
-    total_rel = end_s - start_s
     for s_a, s_b in silences:
         if s_a > cursor + 0.08:
             keep.append({"sourceIn": snap(start_s + cursor), "sourceOut": snap(start_s + s_a)})
@@ -741,9 +885,21 @@ def task_audio_lufs_and_envelope(req: Dict[str, Any]) -> Dict[str, Any]:
         "-",
     ]
     res = subprocess.run(cmd_lufs, capture_output=True, text=True)
-    matches = re.findall(r"I:\s*(-?[0-9.]+)\s*LUFS", res.stderr or "")
-    measured_lufs = float(matches[-1]) if matches else -20.0
-    gain_db = round(max(-18.0, min(18.0, target_lufs - measured_lufs)), 2)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or f"FFmpeg ebur128 falhou (code {res.returncode})")
+    matches = re.findall(r"I:\s*(-inf|-?[0-9.]+)\s*LUFS", res.stderr or "", re.IGNORECASE)
+    raw_lufs = matches[-1].lower() if matches else ""
+    if not raw_lufs or raw_lufs == "-inf":
+        measured_lufs = -70.0
+        gain_db = 0.0
+    else:
+        parsed_lufs = _safe_float(raw_lufs)
+        if parsed_lufs is None or parsed_lufs <= -70.0:
+            measured_lufs = -70.0
+            gain_db = 0.0
+        else:
+            measured_lufs = parsed_lufs
+            gain_db = round(max(-18.0, min(18.0, target_lufs - measured_lufs)), 2)
 
     # Speech envelope at 10 Hz from 8 kHz mono PCM
     sr = 8000
@@ -767,7 +923,11 @@ def task_audio_lufs_and_envelope(req: Dict[str, Any]) -> Dict[str, Any]:
         "s16le",
         "pipe:1",
     ]
-    pcm_raw = subprocess.run(cmd_pcm, capture_output=True).stdout
+    pcm_res = subprocess.run(cmd_pcm, capture_output=True)
+    if pcm_res.returncode != 0:
+        err_txt = pcm_res.stderr.decode("utf-8", errors="replace").strip() if pcm_res.stderr else ""
+        raise RuntimeError(err_txt or f"FFmpeg PCM decode falhou (code {pcm_res.returncode})")
+    pcm_raw = pcm_res.stdout
     samples = np.frombuffer(pcm_raw, dtype=np.int16).astype(np.float32) / 32768.0
     win = sr // 10
     n_wins = len(samples) // max(1, win)
@@ -835,7 +995,11 @@ def task_beat_detect(req: Dict[str, Any]) -> Dict[str, Any]:
         "s16le",
         "pipe:1",
     ]
-    pcm = subprocess.run(cmd, capture_output=True).stdout
+    pcm_res = subprocess.run(cmd, capture_output=True)
+    if pcm_res.returncode != 0:
+        err_txt = pcm_res.stderr.decode("utf-8", errors="replace").strip() if pcm_res.stderr else ""
+        raise RuntimeError(err_txt or f"FFmpeg beat_detect PCM decode falhou (code {pcm_res.returncode})")
+    pcm = pcm_res.stdout
     y = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
     if len(y) < sr:
         return {"bpm": 120.0, "beatOffsetsSeconds": []}
@@ -877,6 +1041,7 @@ def task_ffmpeg_retime(req: Dict[str, Any]) -> Dict[str, Any]:
     end_s = float(args.get("endSeconds") or 0.0)
     speed = max(0.1, min(20.0, float(args.get("speedMultiplier") or 1.5)))
     reverse = bool(args.get("reverse"))
+    maintain_pitch = bool(args.get("maintainPitch", True))
 
     out_dir = ws / "outputs" / "audio"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -886,18 +1051,28 @@ def task_ffmpeg_retime(req: Dict[str, Any]) -> Dict[str, Any]:
     if reverse:
         v_filters.insert(0, "reverse")
 
-    # Build chained atempo filters (each supports 0.5..2.0)
-    rem = speed
-    a_filters: List[str] = []
-    if reverse:
-        a_filters.append("areverse")
-    while rem > 2.0:
-        a_filters.append("atempo=2.0")
-        rem /= 2.0
-    while rem < 0.5:
-        a_filters.append("atempo=0.5")
-        rem /= 0.5
-    a_filters.append(f"atempo={rem:.4f}")
+    has_audio, audio_sr = probe_audio_stream(media_path)
+    audio_args: List[str]
+    if has_audio:
+        a_filters: List[str] = []
+        if reverse:
+            a_filters.append("areverse")
+        if maintain_pitch:
+            # Build chained atempo filters (each supports 0.5..2.0)
+            rem = speed
+            while rem > 2.0:
+                a_filters.append("atempo=2.0")
+                rem /= 2.0
+            while rem < 0.5:
+                a_filters.append("atempo=0.5")
+                rem /= 0.5
+            a_filters.append(f"atempo={rem:.4f}")
+        else:
+            a_filters.append(f"asetrate={audio_sr * speed:.2f}")
+            a_filters.append(f"aresample={audio_sr}")
+        audio_args = ["-af", ",".join(a_filters), "-c:a", "aac", "-b:a", "192k"]
+    else:
+        audio_args = ["-an"]
 
     enc = str(profile.get("ffmpegVideoEncoder") or "libx264")
     enc_flags = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "18"] if enc == "h264_nvenc" else ["-c:v", "libx264", "-preset", "fast", "-crf", "17"]
@@ -917,21 +1092,18 @@ def task_ffmpeg_retime(req: Dict[str, Any]) -> Dict[str, Any]:
         media_path,
         "-vf",
         ",".join(v_filters),
-        "-af",
-        ",".join(a_filters),
+        *audio_args,
         *enc_flags,
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
         str(out_file),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0 and enc == "h264_nvenc":
-        # Fallback to libx264
+        # Fallback to libx264 (capture output so stdout RESULT: protocol stays clean)
         idx = cmd.index("h264_nvenc")
         cmd[idx : idx + 5] = ["libx264", "-preset", "fast", "-crf", "17"]
-        subprocess.run(cmd, check=True)
+        res2 = subprocess.run(cmd, capture_output=True, text=True)
+        if res2.returncode != 0:
+            raise RuntimeError(res2.stderr or "FFmpeg retime (libx264 fallback) falhou")
     elif res.returncode != 0:
         raise RuntimeError(res.stderr or "FFmpeg retime falhou")
 
