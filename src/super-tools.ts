@@ -25,6 +25,7 @@ import {
   HardwareProfileName,
   loadOrCreateBridgeConfig,
   updateBridgeConfig,
+  validateSafeLocalMediaPath,
 } from "./workspace.js";
 
 export interface SuperToolsContext {
@@ -267,7 +268,7 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
               videoTrackIndex: args.video_track_index,
               clipIndex: args.clip_index,
             });
-        const targetMediaPath = args.media_path ?? clip!.mediaPath;
+        const targetMediaPath = validateSafeLocalMediaPath(args.media_path ?? clip!.mediaPath);
 
         // Route 1: Premiere 26.5+ Native Speech-to-Text via UXP
         if (args.engine !== "local_whisper" && ctx.uxpBridge && !args.trimmed_range_only) {
@@ -418,6 +419,7 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
           clipIndex: args.clip_index,
         });
 
+        const safeClipMediaPath = validateSafeLocalMediaPath(clip.mediaPath);
         const language = args.language ?? profile?.captions?.language ?? cfg.defaultLanguage ?? "pt-BR";
         let words: WordToken[] = [];
         let sttSource = "local_faster_whisper";
@@ -428,7 +430,7 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
             const nativeRes = (await ctx.uxpBridge
               .request(
                 "super.transcript.transcribeNative",
-                { mediaPath: clip.mediaPath, projectItemId: clip.projectItemId, language },
+                { mediaPath: safeClipMediaPath, projectItemId: clip.projectItemId, language },
                 { minimumTimeoutMs: 180_000 },
               )
               .catch(() => null)) as { transcriptJson?: string } | null;
@@ -441,7 +443,7 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
 
         if (words.length === 0) {
           const localRes = await ctx.queue.enqueue<{ words: WordToken[] }>("gpu", "whisper_transcribe", {
-            mediaPath: clip.mediaPath,
+            mediaPath: safeClipMediaPath,
             language,
             whisperModel: cfg.whisperModel,
             returnWordsInline: true,
@@ -587,7 +589,7 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
           elapsedSeconds: number;
         }>("gpu", "ai_mask", {
           mode: args.mode,
-          mediaPath: clip.mediaPath,
+          mediaPath: validateSafeLocalMediaPath(clip.mediaPath),
           startSeconds: clip.sourceInSeconds,
           endSeconds: clip.sourceOutSeconds,
           regionHint: args.region_hint,
@@ -652,7 +654,7 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
           facesDetectedRatio: number;
           recommendedScale: number;
         }>("cpu", "face_reframe", {
-          mediaPath: clip.mediaPath,
+          mediaPath: validateSafeLocalMediaPath(clip.mediaPath),
           startSeconds: clip.sourceInSeconds,
           endSeconds: clip.sourceOutSeconds,
           seqWidth: clip.frameWidth,
@@ -715,7 +717,7 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
           removedRangesCount: number;
           timeSavedSeconds: number;
         }>("cpu", "silence_cut_segments", {
-          mediaPath: clip.mediaPath,
+          mediaPath: validateSafeLocalMediaPath(clip.mediaPath),
           startSeconds: clip.sourceInSeconds,
           endSeconds: clip.sourceOutSeconds,
           noiseDb,
@@ -861,7 +863,7 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
           recommendedGainDb: number;
           speechIntervals: Array<{ start: number; end: number }>;
         }>("cpu", "audio_lufs_and_envelope", {
-          mediaPath: dClip.mediaPath,
+          mediaPath: validateSafeLocalMediaPath(dClip.mediaPath),
           startSeconds: dClip.sourceIn,
           endSeconds: dClip.sourceOut,
           targetLufs,
@@ -983,7 +985,7 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
         const mClip = probe.data as { mediaPath: string; sourceIn: number; sourceOut: number; timelineStart: number };
 
         const beatJob = await ctx.queue.enqueue<{ bpm: number; beatOffsetsSeconds: number[] }>("cpu", "beat_detect", {
-          mediaPath: mClip.mediaPath,
+          mediaPath: validateSafeLocalMediaPath(mClip.mediaPath),
           startSeconds: mClip.sourceIn,
           endSeconds: mClip.sourceOut,
         });
@@ -1138,7 +1140,7 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
         });
 
         const retimeJob = await ctx.queue.enqueue<{ outputPath: string; durationSeconds: number }>("gpu", "ffmpeg_retime", {
-          mediaPath: clip.mediaPath,
+          mediaPath: validateSafeLocalMediaPath(clip.mediaPath),
           startSeconds: clip.sourceInSeconds,
           endSeconds: clip.sourceOutSeconds,
           speedMultiplier: args.speed_multiplier,

@@ -50,24 +50,81 @@ entrypoints.setup({
   }
 });
 const BRIDGE_SESSION_KEY = "premiere-mcp.bridge-session";
+const SECURE_TOKEN_KEY = "premiere-super-mcp.uxp-token";
 
-function persistBridgeSession(url, token) {
-  const storage = typeof globalThis !== "undefined" ? globalThis.localStorage : null;
-  if (!storage || typeof storage.setItem !== "function") return;
-  try { storage.setItem(BRIDGE_SESSION_KEY, JSON.stringify({ url: url || "", token: token || "" })); } catch (_) {}
+function getSecureVault() {
+  return storage && storage.secureStorage ? storage.secureStorage : null;
 }
 
-function restoreBridgeSession() {
-  const storage = typeof globalThis !== "undefined" ? globalThis.localStorage : null;
-  if (!storage || typeof storage.getItem !== "function") return;
-  try {
-    const value = JSON.parse(storage.getItem(BRIDGE_SESSION_KEY) || "null");
-    if (!value || typeof value !== "object") return;
-    const urlEl = document.getElementById("bridge-url");
-    const tokenEl = document.getElementById("bridge-token");
-    if (urlEl && typeof value.url === "string" && value.url) urlEl.value = value.url;
-    if (tokenEl && typeof value.token === "string") tokenEl.value = value.token;
-  } catch (_) {}
+function encodeUtf8Bytes(str) {
+  const s = String(str || "");
+  const arr = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) arr[i] = s.charCodeAt(i) & 0xff;
+  return arr;
+}
+
+function decodeUtf8Bytes(bytes) {
+  if (!bytes) return "";
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let out = "";
+  for (let i = 0; i < u8.length; i++) out += String.fromCharCode(u8[i]);
+  return out;
+}
+
+async function persistBridgeSession(url, token) {
+  const local = typeof globalThis !== "undefined" ? globalThis.localStorage : null;
+  const vault = getSecureVault();
+  if (vault && typeof vault.setItem === "function") {
+    try {
+      await vault.setItem(SECURE_TOKEN_KEY, encodeUtf8Bytes(token || ""));
+      if (local && typeof local.setItem === "function") {
+        local.setItem(BRIDGE_SESSION_KEY, JSON.stringify({ url: url || "" }));
+      }
+      return;
+    } catch (_) {}
+  }
+  if (local && typeof local.setItem === "function") {
+    try { local.setItem(BRIDGE_SESSION_KEY, JSON.stringify({ url: url || "", token: token || "" })); } catch (_) {}
+  }
+}
+
+async function restoreBridgeSession() {
+  const local = typeof globalThis !== "undefined" ? globalThis.localStorage : null;
+  const vault = getSecureVault();
+  const urlEl = document.getElementById("bridge-url");
+  const tokenEl = document.getElementById("bridge-token");
+  let legacyToken = "";
+
+  if (local && typeof local.getItem === "function") {
+    try {
+      const value = JSON.parse(local.getItem(BRIDGE_SESSION_KEY) || "null");
+      if (value && typeof value === "object") {
+        if (urlEl && typeof value.url === "string" && value.url) urlEl.value = value.url;
+        if (typeof value.token === "string" && value.token) legacyToken = value.token;
+      }
+    } catch (_) {}
+  }
+
+  if (vault && typeof vault.getItem === "function") {
+    try {
+      const raw = await vault.getItem(SECURE_TOKEN_KEY);
+      const vaultToken = decodeUtf8Bytes(raw);
+      if (vaultToken && tokenEl) {
+        tokenEl.value = vaultToken;
+        return;
+      }
+      if (legacyToken) {
+        await vault.setItem(SECURE_TOKEN_KEY, encodeUtf8Bytes(legacyToken));
+        if (local && typeof local.setItem === "function") {
+          local.setItem(BRIDGE_SESSION_KEY, JSON.stringify({ url: urlEl ? urlEl.value : "" }));
+        }
+        if (tokenEl) tokenEl.value = legacyToken;
+        return;
+      }
+    } catch (_) {}
+  }
+
+  if (legacyToken && tokenEl) tokenEl.value = legacyToken;
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
@@ -78,7 +135,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   try { await workspaceBroker.initialize(); } catch (error) { setStatus(error.message || String(error)); }
   try { await commandRegistry.initialize(); } catch (error) { setStatus(error.message || String(error)); }
   renderWorkspaceStatus();
-  restoreBridgeSession();
+  await restoreBridgeSession();
   renderSuperFeatureMatrix();
   subscribeHostEvents();
   connect();

@@ -1,9 +1,12 @@
-import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
+import { readCaptionsFromSavedPrproj } from "../dist/prproj-captions.js";
+import { validateSafeLocalMediaPath } from "../dist/workspace.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -179,6 +182,51 @@ function runValidation() {
       clearTimeout(timeout);
       child.kill();
 
+      // 8. Node + Python worker URL & UNC path rejection
+      let nodeUrlBlocked = false;
+      let nodeUncBlocked = false;
+      try { validateSafeLocalMediaPath("https://evil.example/leak.mp4"); } catch { nodeUrlBlocked = true; }
+      try { validateSafeLocalMediaPath("\\\\192.0.2.1\\share\\clip.mp4"); } catch { nodeUncBlocked = true; }
+
+      const pyExe = process.platform === "win32"
+        ? path.resolve(__dirname, "..", "local-worker", ".venv", "Scripts", "python.exe")
+        : path.resolve(__dirname, "..", "local-worker", ".venv", "bin", "python");
+      const workerPy = path.resolve(__dirname, "..", "local-worker", "worker.py");
+      const pyUrlTest = spawnSync(
+        pyExe,
+        [workerPy],
+        {
+          input: JSON.stringify({
+            jobId: "sec_url",
+            task: "beat_detect",
+            workspaceDir: path.dirname( path.dirname(resolveBridgeConfigPath()) ),
+            profileSettings: {},
+            args: { mediaPath: "http://127.0.0.1:9/exfil.mp4" },
+          }),
+          encoding: "utf8",
+          windowsHide: true,
+        },
+      );
+      const pyUrlBlocked = pyUrlTest.status !== 0 && /URLs e protocolos externos/.test(pyUrlTest.stdout);
+
+      // 9. .prproj gzip decompression bomb check (20 MiB zero buffer vs 16 MiB cap)
+      const bombPath = path.join(os.tmpdir(), `supermcp_bomb_${process.pid}.prproj`);
+      const prevMax = process.env.SUPER_MAX_PRPROJ_XML_MB;
+      process.env.SUPER_MAX_PRPROJ_XML_MB = "16";
+      let gzipBombBlocked = false;
+      try {
+        writeFileSync(bombPath, gzipSync(Buffer.alloc(20 * 1024 * 1024, 0x41)));
+        try {
+          readCaptionsFromSavedPrproj(bombPath);
+        } catch (bombErr) {
+          gzipBombBlocked = /excedeu o limite/.test(String(bombErr.message || bombErr));
+        }
+      } finally {
+        if (prevMax === undefined) delete process.env.SUPER_MAX_PRPROJ_XML_MB;
+        else process.env.SUPER_MAX_PRPROJ_XML_MB = prevMax;
+        try { unlinkSync(bombPath); } catch {}
+      }
+
       const securityChecks = {
         sandboxedIframePairBlocked: t1.status === 403,
         dnsRebindingBlocked: t2.status === 403,
@@ -188,6 +236,9 @@ function runValidation() {
         malformedJsonHandledGracefully: t5.status === 400,
         pathTraversalProfileRejected: t6.status === 400,
         legitimateCepStatusAlive: t7.status === 200,
+        ffmpegUrlBlockedNodeAndPython: nodeUrlBlocked && pyUrlBlocked,
+        uncNetworkPathBlockedByDefault: nodeUncBlocked,
+        prprojGzipBombBlocked: gzipBombBlocked,
       };
 
       const allSecurityPassed = Object.values(securityChecks).every(Boolean);

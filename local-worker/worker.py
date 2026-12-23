@@ -48,18 +48,51 @@ def emit_result(ok: bool, data: Optional[Dict[str, Any]] = None, error: Optional
     sys.stdout.flush()
 
 
+def network_paths_allowed() -> bool:
+    return os.environ.get("SUPER_ALLOW_NETWORK_PATHS", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def validate_local_media_path(raw_path: Any) -> str:
+    s = str(raw_path or "").strip()
+    if not s or len(s) > 4096:
+        raise ValueError("Caminho de mídia vazio ou inválido.")
+    if any(ch in s for ch in ("\x00", "\r", "\n")) or s.startswith("-"):
+        raise ValueError("Caminho de mídia recusado: caracteres de controle ou prefixo inválido.")
+    # Reject URLs and FFmpeg protocol schemes (http:, https:, rtsp:, concat:, subfile:, pipe:, file:, tcp:, etc.)
+    # Single-letter Windows drive letters (C:\...) are permitted.
+    if "://" in s or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]+:", s):
+        raise ValueError("URLs e protocolos externos não são permitidos no FFmpeg; use apenas arquivos locais.")
+    if (s.startswith("\\\\") or s.startswith("//")) and not network_paths_allowed():
+        raise ValueError(
+            "Caminhos de rede UNC estão bloqueados por padrão. Defina SUPER_ALLOW_NETWORK_PATHS=1 se você edita direto da rede."
+        )
+    p = Path(s).resolve(strict=False)
+    p_str = str(p)
+    if (p_str.startswith("\\\\") or p_str.startswith("//")) and not network_paths_allowed():
+        raise ValueError(
+            "Caminhos de rede UNC estão bloqueados por padrão. Defina SUPER_ALLOW_NETWORK_PATHS=1 se você edita direto da rede."
+        )
+    if not p.exists() or not p.is_file():
+        raise FileNotFoundError(f"Arquivo de mídia local não encontrado: {p_str}")
+    return p_str
+
+
 def probe_video_stream(media_path: str) -> Tuple[int, int, float, float]:
+    safe_path = validate_local_media_path(media_path)
     cmd = [
         "ffprobe",
         "-v",
         "error",
+        "-protocol_whitelist",
+        "file,pipe",
         "-select_streams",
         "v:0",
         "-show_entries",
         "stream=width,height,r_frame_rate,duration:format=duration",
         "-of",
         "json",
-        media_path,
+        "-i",
+        safe_path,
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, check=True)
     info = json.loads(res.stdout)
@@ -158,7 +191,7 @@ def task_ai_mask(req: Dict[str, Any]) -> Dict[str, Any]:
     profile = req["profileSettings"]
     args = req["args"]
 
-    media_path = str(args["mediaPath"])
+    media_path = validate_local_media_path(args["mediaPath"])
     mode = str(args.get("mode") or "human_matting")
     start_s = float(args.get("startSeconds") or 0.0)
     end_s = float(args.get("endSeconds") or 0.0)
@@ -210,6 +243,8 @@ def task_ai_mask(req: Dict[str, Any]) -> Dict[str, Any]:
         "-hide_banner",
         "-loglevel",
         "error",
+        "-protocol_whitelist",
+        "file,pipe",
         "-ss",
         f"{start_s:.4f}",
         "-to",
@@ -369,7 +404,7 @@ def task_whisper_transcribe(req: Dict[str, Any]) -> Dict[str, Any]:
     profile = req["profileSettings"]
     args = req["args"]
 
-    media_path = str(args["mediaPath"])
+    media_path = validate_local_media_path(args["mediaPath"])
     raw_lang = str(args.get("language") or "pt-BR")
     short_lang = raw_lang.split("-")[0].lower() if raw_lang else None
     requested_model = str(args.get("whisperModel") or "auto")
@@ -388,6 +423,8 @@ def task_whisper_transcribe(req: Dict[str, Any]) -> Dict[str, Any]:
         "-hide_banner",
         "-loglevel",
         "error",
+        "-protocol_whitelist",
+        "file,pipe",
         *(["-ss", f"{float(start_s):.4f}"] if start_s is not None else []),
         *(["-to", f"{float(end_s):.4f}"] if (start_s is not None and end_s is not None and float(end_s) > float(start_s)) else []),
         "-i",
@@ -485,7 +522,7 @@ def task_face_reframe(req: Dict[str, Any]) -> Dict[str, Any]:
 
     ws = Path(req["workspaceDir"])
     args = req["args"]
-    media_path = str(args["mediaPath"])
+    media_path = validate_local_media_path(args["mediaPath"])
     start_s = float(args.get("startSeconds") or 0.0)
     end_s = float(args.get("endSeconds") or 0.0)
     sample_fps = float(args.get("sampleFps") or 4.0)
@@ -514,6 +551,8 @@ def task_face_reframe(req: Dict[str, Any]) -> Dict[str, Any]:
         "-hide_banner",
         "-loglevel",
         "error",
+        "-protocol_whitelist",
+        "file,pipe",
         "-ss",
         f"{start_s:.4f}",
         "-to",
@@ -612,7 +651,7 @@ def task_face_reframe(req: Dict[str, Any]) -> Dict[str, Any]:
 
 def task_silence_cut_segments(req: Dict[str, Any]) -> Dict[str, Any]:
     args = req["args"]
-    media_path = str(args["mediaPath"])
+    media_path = validate_local_media_path(args["mediaPath"])
     start_s = float(args.get("startSeconds") or 0.0)
     end_s = float(args.get("endSeconds") or 0.0)
     noise_db = float(args.get("noiseDb") or -35.0)
@@ -626,6 +665,8 @@ def task_silence_cut_segments(req: Dict[str, Any]) -> Dict[str, Any]:
     cmd = [
         "ffmpeg",
         "-hide_banner",
+        "-protocol_whitelist",
+        "file,pipe",
         "-ss",
         f"{start_s:.4f}",
         "-to",
@@ -678,7 +719,7 @@ def task_audio_lufs_and_envelope(req: Dict[str, Any]) -> Dict[str, Any]:
     import numpy as np
 
     args = req["args"]
-    media_path = str(args["mediaPath"])
+    media_path = validate_local_media_path(args["mediaPath"])
     start_s = float(args.get("startSeconds") or 0.0)
     end_s = float(args.get("endSeconds") or 0.0)
     target_lufs = float(args.get("targetLufs") or -14.0)
@@ -686,6 +727,8 @@ def task_audio_lufs_and_envelope(req: Dict[str, Any]) -> Dict[str, Any]:
     cmd_lufs = [
         "ffmpeg",
         "-hide_banner",
+        "-protocol_whitelist",
+        "file,pipe",
         "-ss",
         f"{start_s:.4f}",
         *(["-to", f"{end_s:.4f}"] if end_s > start_s else []),
@@ -709,6 +752,8 @@ def task_audio_lufs_and_envelope(req: Dict[str, Any]) -> Dict[str, Any]:
         "-hide_banner",
         "-loglevel",
         "error",
+        "-protocol_whitelist",
+        "file,pipe",
         "-ss",
         f"{start_s:.4f}",
         *(["-to", f"{end_s:.4f}"] if end_s > start_s else []),
@@ -765,7 +810,7 @@ def task_beat_detect(req: Dict[str, Any]) -> Dict[str, Any]:
     from scipy.signal import find_peaks
 
     args = req["args"]
-    media_path = str(args["mediaPath"])
+    media_path = validate_local_media_path(args["mediaPath"])
     start_s = float(args.get("startSeconds") or 0.0)
     end_s = float(args.get("endSeconds") or 0.0)
 
@@ -775,6 +820,8 @@ def task_beat_detect(req: Dict[str, Any]) -> Dict[str, Any]:
         "-hide_banner",
         "-loglevel",
         "error",
+        "-protocol_whitelist",
+        "file,pipe",
         "-ss",
         f"{start_s:.4f}",
         *(["-to", f"{end_s:.4f}"] if end_s > start_s else []),
@@ -825,7 +872,7 @@ def task_ffmpeg_retime(req: Dict[str, Any]) -> Dict[str, Any]:
     ws = Path(req["workspaceDir"])
     profile = req["profileSettings"]
     args = req["args"]
-    media_path = str(args["mediaPath"])
+    media_path = validate_local_media_path(args["mediaPath"])
     start_s = float(args.get("startSeconds") or 0.0)
     end_s = float(args.get("endSeconds") or 0.0)
     speed = max(0.1, min(20.0, float(args.get("speedMultiplier") or 1.5)))
@@ -861,6 +908,8 @@ def task_ffmpeg_retime(req: Dict[str, Any]) -> Dict[str, Any]:
         "-hide_banner",
         "-loglevel",
         "error",
+        "-protocol_whitelist",
+        "file,pipe",
         "-ss",
         f"{start_s:.4f}",
         *(["-to", f"{end_s:.4f}"] if end_s > start_s else []),

@@ -24,9 +24,12 @@ Como o servidor MCP permanece em execução enquanto o cliente de IA (Antigravit
   }
   ```
 
-### 3. Contenção e Sanitização de Caminhos (`sanitizeProfileId`)
-- Todo identificador de perfil de cliente (`activeClientProfile` e operações de leitura/gravação/exclusão em `src/client-profiles.ts` e `src/workspace.ts`) passa por `sanitizeProfileId` (`^[a-z0-9_-]{1,80}$`) e verificação de contenção de diretório (`path.dirname(resolved) === path.resolve(profilesDir)`), impedindo *Path Traversal*.
-- A ponte de arquivos CEP valida o proprietário e as ACLs do diretório temporário antes de executar qualquer `.jsx`.
+### 3. Contenção de Caminhos, Proteção do FFmpeg e Limite de Descompressão `.prproj`
+- **Sanitização de Perfis (`sanitizeProfileId`):** Todo identificador de perfil de cliente passa por `sanitizeProfileId` (`^[a-z0-9_-]{1,80}$`) e verificação de contenção de diretório (`path.dirname(resolved) === path.resolve(profilesDir)`), impedindo *Path Traversal*.
+- **FFmpeg / FFprobe somente para arquivos locais (`-protocol_whitelist file,pipe`):** Tanto o servidor Node.js (`validateSafeLocalMediaPath`) quanto o worker Python (`validate_local_media_path`) recusam URLs (`http://`, `https://`, `rtsp://`, etc.), pseudo-protocolos (`concat:`, `subfile:`) e caminhos de rede UNC (`\\servidor\pasta`), além de passar `-protocol_whitelist file,pipe` em todas as invocações do FFmpeg e FFprobe. Caso você trabalhe com mídias em um NAS/servidor local, basta definir `SUPER_ALLOW_NETWORK_PATHS=1`.
+- **Limite contra Bomba Gzip em `.prproj` (`maxOutputLength`):** O leitor de legendas `readCaptionsFromSavedPrproj` aplica `maxOutputLength` de **512 MB** no `gunzipSync` (ajustável via `SUPER_MAX_PRPROJ_XML_MB`), impedindo que projetos maliciosos esgotem a memória RAM.
+- **Token UXP no `secureStorage`:** O plugin UXP persiste o token no cofre criptografado `uxp.storage.secureStorage` do sistema operacional (migrando e limpando automaticamente qualquer valor legado do `localStorage`).
+- **ACLs da Ponte CEP:** A ponte de arquivos CEP valida o proprietário e as ACLs do diretório temporário antes de executar qualquer `.jsx`.
 
 ### 4. Verificação de Integridade SHA-256 e Dependências Fixadas
 - Todos os modelos ONNX baixados por `local-worker/download_models.py` têm seu hash **SHA-256** conferido antes e imediatamente após o download; arquivos corrompidos ou adulterados são descartados antes do uso.

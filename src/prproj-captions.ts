@@ -1,7 +1,15 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
+import { validateSafeLocalMediaPath } from "./workspace.js";
 
 export const PREMIERE_TICKS_PER_SECOND = 254_016_000_000;
+const MAX_COMPRESSED_PRPROJ_BYTES = 256 * 1024 * 1024; // 256 MiB compressed ceiling
+
+function resolveMaxPrprojXmlBytes(): number {
+  const envMb = Number(process.env.SUPER_MAX_PRPROJ_XML_MB ?? "");
+  const mb = Number.isFinite(envMb) && envMb >= 16 && envMb <= 4096 ? envMb : 512;
+  return Math.floor(mb * 1024 * 1024);
+}
 
 export interface ParsedCaptionCue {
   trackIndex: number;
@@ -53,29 +61,51 @@ function extractPossibleCaptionText(payload: string): string | null {
     }
   }
 
-  // Strip residual XML tags if nested
   const plain = decoded.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
   return plain || null;
 }
 
 /**
  * Reads caption tracks & cues directly from a saved Premiere .prproj file (gzipped XML).
- * Safe & read-only: never modifies the .prproj on disk.
+ * Safe & read-only: validates local file path and enforces maxOutputLength (default 512 MiB)
+ * on gunzipSync to prevent gzip decompression memory spikes.
  */
 export function readCaptionsFromSavedPrproj(prprojPath: string): PrprojCaptionReadResult | null {
-  if (!prprojPath || !existsSync(prprojPath)) return null;
-  const rawBuf = readFileSync(prprojPath);
-  let xml: string;
+  let safePath: string;
   try {
-    xml = rawBuf[0] === 0x1f && rawBuf[1] === 0x8b
-      ? gunzipSync(rawBuf).toString("utf8")
-      : rawBuf.toString("utf8");
+    safePath = validateSafeLocalMediaPath(prprojPath);
   } catch {
     return null;
   }
 
+  const maxXmlBytes = resolveMaxPrprojXmlBytes();
+  const st = statSync(safePath);
+  if (st.size <= 0 || st.size > Math.max(MAX_COMPRESSED_PRPROJ_BYTES, maxXmlBytes)) {
+    throw new Error(`Arquivo .prproj excede o limite de segurança para leitura em memória (${Math.round(st.size / (1024 * 1024))} MB).`);
+  }
+
+  const rawBuf = readFileSync(safePath);
+  let xml: string;
+  try {
+    if (rawBuf[0] === 0x1f && rawBuf[1] === 0x8b) {
+      xml = gunzipSync(rawBuf, { maxOutputLength: maxXmlBytes }).toString("utf8");
+    } else {
+      if (rawBuf.byteLength > maxXmlBytes) {
+        throw new Error("XML .prproj excede o limite máximo permitido.");
+      }
+      xml = rawBuf.toString("utf8");
+    }
+  } catch (err) {
+    const code = (err as { code?: string })?.code;
+    if (code === "ERR_BUFFER_TOO_LARGE") {
+      throw new Error(
+        `O XML descompactado do .prproj excedeu o limite de ${Math.round(maxXmlBytes / (1024 * 1024))} MB (defina SUPER_MAX_PRPROJ_XML_MB se precisar aumentar).`,
+      );
+    }
+    return null;
+  }
+
   const cues: ParsedCaptionCue[] = [];
-  // Match CaptionTrackItem / DataTrackItem blocks containing Start, End, and Caption/Text data
   const itemRegex = /<(?:CaptionTrackItem|DataClipTrackItem|CaptionClip)[^>]*>([\s\S]*?)<\/(?:CaptionTrackItem|DataClipTrackItem|CaptionClip)>/g;
   let match: RegExpExecArray | null;
   while ((match = itemRegex.exec(xml)) !== null) {

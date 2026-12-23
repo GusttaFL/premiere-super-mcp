@@ -1,8 +1,51 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, copyFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, copyFileSync, readdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+export function networkPathsAllowed(): boolean {
+  return /^(1|true|yes|on)$/i.test(process.env.SUPER_ALLOW_NETWORK_PATHS?.trim() ?? "");
+}
+
+/**
+ * Validates that a media or project path points to an existing local regular file,
+ * blocking URLs, FFmpeg pseudo-protocols (concat:, subfile:, http:, etc.), CLI flag
+ * injection, and UNC network shares (unless SUPER_ALLOW_NETWORK_PATHS=1).
+ */
+export function validateSafeLocalMediaPath(rawPath: string): string {
+  const trimmed = String(rawPath ?? "").trim();
+  if (!trimmed || trimmed.length > 4096) {
+    throw new Error("Caminho de arquivo inválido ou vazio.");
+  }
+  if (/[\0\r\n]/.test(trimmed) || trimmed.startsWith("-")) {
+    throw new Error("Caminho de arquivo recusado: caracteres de controle ou prefixo inválido.");
+  }
+  // Any 2+ letter scheme: (http:, https:, rtsp:, file:, concat:, subfile:, pipe:, tcp:, etc.)
+  // Single-letter Windows drive prefixes like C:\ or D:/ are allowed.
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]+:/.test(trimmed) || trimmed.includes("://")) {
+    throw new Error("URLs e protocolos externos não são permitidos em caminhos de mídia; informe um arquivo local.");
+  }
+  if ((trimmed.startsWith("\\\\") || trimmed.startsWith("//")) && !networkPathsAllowed()) {
+    throw new Error(
+      "Caminhos de rede UNC (\\\\servidor\\pasta) estão bloqueados por padrão. Defina SUPER_ALLOW_NETWORK_PATHS=1 caso edite projetos direto da rede.",
+    );
+  }
+  const resolved = path.resolve(trimmed);
+  if ((resolved.startsWith("\\\\") || resolved.startsWith("//")) && !networkPathsAllowed()) {
+    throw new Error(
+      "Caminhos de rede UNC estão bloqueados por padrão. Defina SUPER_ALLOW_NETWORK_PATHS=1 caso edite projetos direto da rede.",
+    );
+  }
+  if (!existsSync(resolved)) {
+    throw new Error(`Arquivo local não encontrado: ${resolved}`);
+  }
+  const st = statSync(resolved);
+  if (!st.isFile()) {
+    throw new Error("O caminho informado não é um arquivo regular.");
+  }
+  return resolved;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
