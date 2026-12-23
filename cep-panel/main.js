@@ -343,6 +343,13 @@
     });
   }
 
+  function sanitizeProfileIdLocal(raw) {
+    if (!raw) return null;
+    var s = String(raw).trim().toLowerCase();
+    if (!/^[a-z0-9_-]{1,80}$/.test(s)) return null;
+    return s;
+  }
+
   function saveRuntimePreference(patch) {
     workspaceDir = resolveWorkspaceDir();
     var cfgPath = path.join(workspaceDir, ".runtime", "bridge-config.json");
@@ -357,6 +364,9 @@
       defaultLanguage: "pt-BR",
       whisperModel: "auto",
     };
+    if (Object.prototype.hasOwnProperty.call(patch, "activeClientProfile")) {
+      patch.activeClientProfile = sanitizeProfileIdLocal(patch.activeClientProfile);
+    }
     Object.keys(patch).forEach(function (k) { current[k] = patch[k]; });
     current.updatedAt = new Date().toISOString();
     writeJsonAtomic(cfgPath, current);
@@ -397,9 +407,19 @@
 
     var cfg = readBridgeConfig();
     var port = (cfg && cfg.controlPort) || 7778;
+    if (!cfg || !cfg.uxpToken) return;
     try {
       var req = http.get(
-        { host: "127.0.0.1", port: port, path: "/status", timeout: 1000 },
+        {
+          host: "127.0.0.1",
+          port: port,
+          path: "/status",
+          headers: {
+            Host: "127.0.0.1:" + port,
+            "X-Super-Control-Token": cfg.uxpToken,
+          },
+          timeout: 1000,
+        },
         function (res) {
           var raw = "";
           res.setEncoding("utf8");
@@ -501,6 +521,29 @@
     var refreshBtn = document.getElementById("btnRefreshProfiles");
     if (refreshBtn) {
       refreshBtn.addEventListener("click", loadProfilesDropdown);
+    }
+    var copyTokenBtn = document.getElementById("btnCopyUxpToken");
+    if (copyTokenBtn) {
+      copyTokenBtn.addEventListener("click", function () {
+        var cfg = readBridgeConfig();
+        if (!cfg || !cfg.uxpToken) {
+          addLog("Inicie o servidor MCP uma vez para gerar o token local.", "err");
+          return;
+        }
+        var ta = document.createElement("textarea");
+        ta.value = cfg.uxpToken;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          document.execCommand("copy");
+          addLog("Token UXP copiado! Cole no painel UXP.", "ok");
+        } catch (e) {
+          addLog("Falha ao copiar token.", "err");
+        }
+        document.body.removeChild(ta);
+      });
     }
     var folderBtns = document.querySelectorAll(".btn-folder");
     for (var i = 0; i < folderBtns.length; i++) {

@@ -1,4 +1,7 @@
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
+import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -6,11 +9,45 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const serverEntry = path.resolve(__dirname, "..", "dist", "index.js");
 
+function rawHttpRequest({ port, method = "GET", pathName = "/status", headers = {}, body = undefined }) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        method,
+        path: pathName,
+        headers,
+        timeout: 3000,
+      },
+      (res) => {
+        let raw = "";
+        res.setEncoding("utf8");
+        res.on("data", (c) => (raw += c));
+        res.on("end", () => resolve({ status: res.statusCode, body: raw, headers: res.headers }));
+      },
+    );
+    req.on("error", reject);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
+}
+
+function resolveBridgeConfigPath() {
+  const ws = process.env.PREMIERE_SUPER_WORKSPACE?.trim()
+    ? path.resolve(process.env.PREMIERE_SUPER_WORKSPACE.trim())
+    : path.join(os.homedir(), "Documents", "PremiereSuperMCP");
+  return path.join(ws, ".runtime", "bridge-config.json");
+}
+
 function runValidation() {
   return new Promise((resolve, reject) => {
+    const testUxpPort = 17777;
+    const testControlPort = 17778;
     const child = spawn(process.execPath, [serverEntry], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      env: { ...process.env, PREMIERE_UXP_PORT: String(testUxpPort), SUPER_ENABLE_UNSAFE_SCRIPT: "0" },
     });
 
     let buf = "";
@@ -39,7 +76,7 @@ function runValidation() {
     const timeout = setTimeout(() => {
       child.kill();
       reject(new Error("MCP stdio validation timed out"));
-    }, 15_000);
+    }, 20_000);
 
     (async () => {
       sendRpc({
@@ -49,7 +86,7 @@ function runValidation() {
         params: {
           protocolVersion: "2025-11-25",
           capabilities: {},
-          clientInfo: { name: "super-mcp-validator", version: "1.0.0" },
+          clientInfo: { name: "super-mcp-validator", version: "1.0.1" },
         },
       });
 
@@ -63,24 +100,105 @@ function runValidation() {
       const hasUnsafe = tools.some((t) => t.name === "execute_extendscript");
       const hasUxp = tools.some((t) => t.name.endsWith("_uxp"));
 
-      sendRpc({
-        jsonrpc: "2.0",
-        id: 3,
-        method: "tools/call",
-        params: { name: "super_client_profile", arguments: { action: "list" } },
+      // Live security exploit checks against 127.0.0.1:<testControlPort>
+      const cfg = JSON.parse(readFileSync(resolveBridgeConfigPath(), "utf8"));
+      const port = testControlPort;
+      const token = cfg.uxpToken;
+
+      // 1. Sandboxed iframe Origin: null token theft on /pair-uxp -> must fail (403/404, never 200)
+      const t1 = await rawHttpRequest({
+        port,
+        pathName: "/pair-uxp",
+        headers: { Host: `127.0.0.1:${port}`, Origin: "null" },
       });
-      while (!responses.has(3)) await new Promise((r) => setTimeout(r, 60));
+
+      // 2. DNS Rebinding Host header -> must be 403
+      const t2 = await rawHttpRequest({
+        port,
+        pathName: "/status",
+        headers: { Host: `evil.attacker.test:${port}`, "X-Super-Control-Token": token },
+      });
+
+      // 3. Browser Origin header even with valid token -> must be 403
+      const t3 = await rawHttpRequest({
+        port,
+        pathName: "/status",
+        headers: { Host: `127.0.0.1:${port}`, Origin: "https://evil.example", "X-Super-Control-Token": token },
+      });
+
+      // 4. Unauthenticated POST /config, /cancel-job, /open-folder -> must be 401
+      const t4a = await rawHttpRequest({
+        port,
+        method: "POST",
+        pathName: "/config",
+        headers: { Host: `127.0.0.1:${port}`, "Content-Type": "application/json" },
+        body: '{"hardwareProfile":"cpu_only"}',
+      });
+      const t4b = await rawHttpRequest({
+        port,
+        method: "POST",
+        pathName: "/open-folder",
+        headers: { Host: `127.0.0.1:${port}`, "Content-Type": "application/json" },
+        body: '{"folder":"root"}',
+      });
+
+      // 5. Malformed JSON POST /config with valid token -> must return 400 and NOT crash server
+      const t5 = await rawHttpRequest({
+        port,
+        method: "POST",
+        pathName: "/config",
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          "Content-Type": "application/json",
+          "X-Super-Control-Token": token,
+        },
+        body: "{malformed_json",
+      });
+
+      // 6. Path traversal activeClientProfile with valid token -> must return 400
+      const t6 = await rawHttpRequest({
+        port,
+        method: "POST",
+        pathName: "/config",
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          "Content-Type": "application/json",
+          "X-Super-Control-Token": token,
+        },
+        body: JSON.stringify({ activeClientProfile: "../../Windows/win" }),
+      });
+
+      // 7. Legitimate authenticated CEP request after malformed JSON -> must return 200 (server alive!)
+      const t7 = await rawHttpRequest({
+        port,
+        method: "GET",
+        pathName: "/status",
+        headers: { Host: `127.0.0.1:${port}`, "X-Super-Control-Token": token },
+      });
 
       clearTimeout(timeout);
       child.kill();
 
+      const securityChecks = {
+        sandboxedIframePairBlocked: t1.status === 403,
+        dnsRebindingBlocked: t2.status === 403,
+        browserOriginBlocked: t3.status === 403,
+        unauthPostConfigBlocked: t4a.status === 401,
+        unauthPostOpenFolderBlocked: t4b.status === 401,
+        malformedJsonHandledGracefully: t5.status === 400,
+        pathTraversalProfileRejected: t6.status === 400,
+        legitimateCepStatusAlive: t7.status === 200,
+      };
+
+      const allSecurityPassed = Object.values(securityChecks).every(Boolean);
+
       resolve({
-        ok: true,
+        ok: allSecurityPassed && !hasUnsafe && superTools.length === 11,
         totalToolsRegistered: tools.length,
-        unsafeScriptUnlocked: hasUnsafe,
+        unsafeScriptDisabledByDefault: !hasUnsafe,
         uxpToolsRegistered: hasUxp,
         superToolsCount: superTools.length,
-        superTools,
+        securityChecks,
       });
     })().catch((e) => {
       clearTimeout(timeout);
@@ -93,7 +211,7 @@ function runValidation() {
 runValidation()
   .then((res) => {
     console.log(JSON.stringify(res, null, 2));
-    if (res.superToolsCount < 11 || !res.unsafeScriptUnlocked) {
+    if (!res.ok) {
       process.exit(1);
     }
   })

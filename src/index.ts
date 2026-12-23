@@ -10,12 +10,14 @@ import { probeLiveHardware, LocalWorkerQueueManager, resolveWorkerPythonPath } f
 import { registerSuperTools } from "./super-tools.js";
 import { ensureWorkspacePaths, loadOrCreateBridgeConfig, REPO_ROOT } from "./workspace.js";
 
-// Enable FULL permissions across all inherited premiere-pro-mcp tools + compact schema to save tokens
+// Safe default: unsafe-script (arbitrary ExtendScript execution) is OFF by default to prevent prompt injection
+// from untrusted transcripts/captions. Set SUPER_ENABLE_UNSAFE_SCRIPT=1 to explicitly unlock it.
+const unsafeScriptOptIn = /^(1|true|yes|on)$/i.test(process.env.SUPER_ENABLE_UNSAFE_SCRIPT?.trim() ?? "");
+
 if (!process.env.PREMIERE_MCP_CAPABILITIES) {
-  process.env.PREMIERE_MCP_CAPABILITIES = "inspect,edit,export,filesystem,unsafe-script";
-}
-if (!process.env.PREMIERE_MCP_EXTENSION_ACTIONS) {
-  process.env.PREMIERE_MCP_EXTENSION_ACTIONS = "1";
+  process.env.PREMIERE_MCP_CAPABILITIES = unsafeScriptOptIn
+    ? "inspect,edit,export,filesystem,unsafe-script"
+    : "inspect,edit,export,filesystem";
 }
 if (!process.env.PREMIERE_MCP_SCHEMA_PROFILE) {
   process.env.PREMIERE_MCP_SCHEMA_PROFILE = "compact";
@@ -35,8 +37,9 @@ async function runDoctor(): Promise<void> {
       {
         ok: true,
         name: "premiere-super-mcp",
-        version: "1.0.0",
+        version: "1.0.1",
         authorities: process.env.PREMIERE_MCP_CAPABILITIES?.split(","),
+        unsafeScriptEnabled: Boolean(process.env.PREMIERE_MCP_CAPABILITIES?.includes("unsafe-script")),
         schemaProfile: process.env.PREMIERE_MCP_SCHEMA_PROFILE,
         workspaceRoot: paths.root,
         uxpPort: cfg.uxpPort,
@@ -55,19 +58,22 @@ async function runDoctor(): Promise<void> {
 
 if (cliArgs.includes("--help") || cliArgs.includes("-h")) {
   console.log(`
-premiere-super-mcp v1.0.0 — Unified Premiere Pro 26.5 + 27.0 (Standby) + Local GPU/CPU MCP
+premiere-super-mcp v1.0.1 — Unified Premiere Pro 26.5 + 27.0 (Standby) + Local GPU/CPU MCP
 
 Usage:
   premiere-super-mcp                   Start unified MCP server over stdio
   premiere-super-mcp --doctor          Run privacy-safe local hardware & environment check
   premiere-super-mcp --install-plugins Install compact CEP & UXP plugins for Premiere Pro
   premiere-super-mcp --version         Print version
+
+Environment:
+  SUPER_ENABLE_UNSAFE_SCRIPT=1         Opt-in to unlock execute_extendscript / evaluate_expression (default: off)
 `);
   process.exit(0);
 }
 
 if (cliArgs.includes("--version") || cliArgs.includes("-v")) {
-  console.log("1.0.0");
+  console.log("1.0.1");
   process.exit(0);
 }
 
@@ -104,12 +110,10 @@ async function main(): Promise<void> {
     requestTimeoutMs: 120_000,
   });
 
-  // Bind UXP WebSocket on 127.0.0.1:7777 (non-fatal if another stdio instance holds it; .claim() hands off on demand)
   await uxpBridge.start().catch(() => undefined);
 
   const queue = new LocalWorkerQueueManager();
 
-  // Bind loopback control endpoint on 127.0.0.1:7778 for the Premiere Workspace UI panel
   await startLocalPanelControlServer({
     port: cfg.controlPort,
     queue,
@@ -117,14 +121,12 @@ async function main(): Promise<void> {
     uxpBridge,
   });
 
-  // Create base server inheriting ALL 453 core + unsafe-script + 98 UXP + extension tools
   const server = createServer(bridgeOptions, {
     uxpBridge,
     schemaProfile: "compact",
     bridgeMode: "auto",
   });
 
-  // Register our 11 new hybrid & local GPU/CPU Super Tools
   registerSuperTools(server, {
     bridgeOptions,
     uxpBridge,

@@ -39,6 +39,28 @@ export interface WorkspacePaths {
   cepTempDir: string;
 }
 
+export function sanitizeProfileId(raw: string): string {
+  const trimmed = String(raw ?? "").trim();
+  if (!/^[a-zA-Z0-9_-]{1,80}$/.test(trimmed)) {
+    const cleaned = trimmed.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+    if (!cleaned || cleaned.length > 80 || trimmed.includes("..") || trimmed.includes("/") || trimmed.includes("\\")) {
+      throw new Error("Profile id must contain 1-80 safe characters (letters, digits, hyphen, underscore) without path separators.");
+    }
+    return cleaned;
+  }
+  return trimmed.toLowerCase();
+}
+
+function trySanitizeOptionalProfileId(value: unknown, fallback: string | null): string | null {
+  if (value === null || value === "") return null;
+  if (typeof value !== "string") return fallback;
+  try {
+    return sanitizeProfileId(value);
+  } catch {
+    return fallback;
+  }
+}
+
 export function resolveWorkspaceRoot(): string {
   const envPath = process.env.PREMIERE_SUPER_WORKSPACE?.trim();
   if (envPath) {
@@ -121,15 +143,18 @@ export function loadOrCreateBridgeConfig(paths = ensureWorkspacePaths()): Bridge
       : randomBytes(24).toString("hex");
 
   const envPort = Number(process.env.PREMIERE_UXP_PORT ?? "");
-  const uxpPort = Number.isInteger(envPort) && envPort > 0 && envPort <= 65535
+  const hasEnvPort = Number.isInteger(envPort) && envPort > 0 && envPort <= 65535;
+  const uxpPort = hasEnvPort
     ? envPort
     : typeof existing.uxpPort === "number" && existing.uxpPort > 0
       ? existing.uxpPort
       : 7777;
 
-  const controlPort = typeof existing.controlPort === "number" && existing.controlPort > 0
-    ? existing.controlPort
-    : uxpPort + 1;
+  const controlPort = hasEnvPort
+    ? uxpPort + 1
+    : typeof existing.controlPort === "number" && existing.controlPort > 0
+      ? existing.controlPort
+      : uxpPort + 1;
 
   const envHw = process.env.SUPER_HARDWARE_PROFILE?.trim() as HardwareProfileName | undefined;
   const validHw: HardwareProfileName[] = ["auto", "rtx_8gb", "low_vram", "cpu_only"];
@@ -139,6 +164,11 @@ export function loadOrCreateBridgeConfig(paths = ensureWorkspacePaths()): Bridge
       ? existing.hardwareProfile
       : "auto";
 
+  const activeClientProfile =
+    existing.activeClientProfile === undefined
+      ? "example-reels-dinamico"
+      : trySanitizeOptionalProfileId(existing.activeClientProfile, null);
+
   const config: BridgeRuntimeConfig = {
     schemaVersion: 1,
     uxpPort,
@@ -147,13 +177,19 @@ export function loadOrCreateBridgeConfig(paths = ensureWorkspacePaths()): Bridge
     cepTempDir: paths.cepTempDir,
     workspaceDir: paths.root,
     hardwareProfile,
-    activeClientProfile: typeof existing.activeClientProfile === "string" ? existing.activeClientProfile : "example-reels-dinamico",
+    activeClientProfile,
     defaultLanguage: process.env.SUPER_DEFAULT_LANGUAGE?.trim() || existing.defaultLanguage || "pt-BR",
     whisperModel: process.env.SUPER_WHISPER_MODEL?.trim() || existing.whisperModel || "auto",
     updatedAt: new Date().toISOString(),
   };
 
-  writeJsonAtomic(paths.bridgeConfigFile, config);
+  const persistedConfig: BridgeRuntimeConfig = {
+    ...config,
+    uxpPort: hasEnvPort ? (typeof existing.uxpPort === "number" && existing.uxpPort > 0 ? existing.uxpPort : 7777) : config.uxpPort,
+    controlPort: hasEnvPort ? (typeof existing.controlPort === "number" && existing.controlPort > 0 ? existing.controlPort : 7778) : config.controlPort,
+  };
+
+  writeJsonAtomic(paths.bridgeConfigFile, persistedConfig);
   return config;
 }
 
@@ -162,9 +198,17 @@ export function updateBridgeConfig(
   paths = ensureWorkspacePaths(),
 ): BridgeRuntimeConfig {
   const current = loadOrCreateBridgeConfig(paths);
+  const sanitizedPatch = { ...patch };
+  if ("activeClientProfile" in sanitizedPatch) {
+    if (sanitizedPatch.activeClientProfile === null || sanitizedPatch.activeClientProfile === "") {
+      sanitizedPatch.activeClientProfile = null;
+    } else if (typeof sanitizedPatch.activeClientProfile === "string") {
+      sanitizedPatch.activeClientProfile = sanitizeProfileId(sanitizedPatch.activeClientProfile);
+    }
+  }
   const updated: BridgeRuntimeConfig = {
     ...current,
-    ...patch,
+    ...sanitizedPatch,
     updatedAt: new Date().toISOString(),
   };
   writeJsonAtomic(paths.bridgeConfigFile, updated);

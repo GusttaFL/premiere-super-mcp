@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
 import path from "node:path";
-import { ensureWorkspacePaths, loadOrCreateBridgeConfig, updateBridgeConfig, writeJsonAtomic } from "./workspace.js";
+import { ensureWorkspacePaths, loadOrCreateBridgeConfig, sanitizeProfileId, updateBridgeConfig, writeJsonAtomic } from "./workspace.js";
 
 export interface ClientStyleProfile {
   id: string;
@@ -55,12 +55,14 @@ export interface ClientStyleProfile {
   };
 }
 
-function sanitizeProfileId(raw: string): string {
-  const cleaned = raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
-  if (!cleaned || cleaned.length > 80) {
-    throw new Error("Profile id must contain 1-80 alphanumeric, hyphen, or underscore characters.");
+function resolveContainedProfileFile(profilesDir: string, rawId: string): { id: string; filePath: string } {
+  const id = sanitizeProfileId(rawId);
+  const root = path.resolve(profilesDir);
+  const filePath = path.resolve(root, `${id}.json`);
+  if (path.dirname(filePath) !== root || path.basename(filePath) !== `${id}.json`) {
+    throw new Error("Invalid profile path containment.");
   }
-  return cleaned;
+  return { id, filePath };
 }
 
 export function listClientProfiles(): { activeProfileId: string | null; profiles: ClientStyleProfile[] } {
@@ -72,10 +74,11 @@ export function listClientProfiles(): { activeProfileId: string | null; profiles
     try {
       const parsed = JSON.parse(readFileSync(path.join(paths.profiles, file), "utf8"));
       if (parsed && typeof parsed === "object" && typeof parsed.id === "string") {
-        profiles.push(parsed as ClientStyleProfile);
+        const cleanId = sanitizeProfileId(parsed.id);
+        profiles.push({ ...(parsed as ClientStyleProfile), id: cleanId });
       }
     } catch {
-      // Skip malformed JSON
+      // Skip malformed or invalid-ID JSON
     }
   }
   return {
@@ -87,12 +90,17 @@ export function listClientProfiles(): { activeProfileId: string | null; profiles
 export function getClientProfile(profileId?: string | null): ClientStyleProfile | null {
   const paths = ensureWorkspacePaths();
   const cfg = loadOrCreateBridgeConfig(paths);
-  const wanted = profileId ? sanitizeProfileId(profileId) : cfg.activeClientProfile;
-  if (!wanted) return null;
-  const filePath = path.join(paths.profiles, `${wanted}.json`);
-  if (!existsSync(filePath)) return null;
+  const candidate = profileId ?? cfg.activeClientProfile;
+  if (!candidate) return null;
+  let resolved: { id: string; filePath: string };
   try {
-    return JSON.parse(readFileSync(filePath, "utf8")) as ClientStyleProfile;
+    resolved = resolveContainedProfileFile(paths.profiles, candidate);
+  } catch {
+    return null;
+  }
+  if (!existsSync(resolved.filePath)) return null;
+  try {
+    return JSON.parse(readFileSync(resolved.filePath, "utf8")) as ClientStyleProfile;
   } catch {
     return null;
   }
@@ -100,13 +108,12 @@ export function getClientProfile(profileId?: string | null): ClientStyleProfile 
 
 export function saveClientProfile(profile: ClientStyleProfile, setActive = true): ClientStyleProfile {
   const paths = ensureWorkspacePaths();
-  const id = sanitizeProfileId(profile.id || profile.name || "cliente");
+  const { id, filePath } = resolveContainedProfileFile(paths.profiles, profile.id || profile.name || "cliente");
   const normalized: ClientStyleProfile = {
     ...profile,
     id,
     name: profile.name?.trim() || id,
   };
-  const filePath = path.join(paths.profiles, `${id}.json`);
   writeJsonAtomic(filePath, normalized);
   if (setActive) {
     updateBridgeConfig({ activeClientProfile: id }, paths);
@@ -116,8 +123,7 @@ export function saveClientProfile(profile: ClientStyleProfile, setActive = true)
 
 export function deleteClientProfile(profileId: string): boolean {
   const paths = ensureWorkspacePaths();
-  const id = sanitizeProfileId(profileId);
-  const filePath = path.join(paths.profiles, `${id}.json`);
+  const { id, filePath } = resolveContainedProfileFile(paths.profiles, profileId);
   if (!existsSync(filePath)) return false;
   unlinkSync(filePath);
   const cfg = loadOrCreateBridgeConfig(paths);

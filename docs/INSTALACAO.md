@@ -43,16 +43,16 @@ cd local-worker
 uv venv --python 3.12 .venv
 ```
 
-**Em PCs com GPU NVIDIA (CUDA):**
+**Em PCs com GPU NVIDIA (CUDA — versões fixadas):**
 ```powershell
-uv pip install --python .venv/Scripts/python.exe "faster-whisper>=1.1.1" "opencv-python-headless>=4.10.0" "numpy>=1.26.4,<2.3.0" "scipy>=1.13.0" "huggingface-hub>=0.27.0" "nvidia-cublas-cu12>=12.4.0" "nvidia-cudnn-cu12>=9.1.0" "nvidia-cublas" "nvidia-cudnn-cu13" "nvidia-cuda-runtime" "nvidia-cufft" "nvidia-curand"
+uv pip install --python .venv/Scripts/python.exe -r requirements.lock.txt
 uv pip uninstall --python .venv/Scripts/python.exe onnxruntime
-uv pip install --python .venv/Scripts/python.exe --no-deps "onnxruntime-gpu>=1.20.1"
+uv pip install --python .venv/Scripts/python.exe --no-deps "onnxruntime-gpu==1.32.0"
 ```
 
-**Em PCs sem placa NVIDIA (Apenas CPU / Outras GPUs):**
+**Em PCs sem placa NVIDIA (Apenas CPU — versões fixadas):**
 ```bash
-uv pip install --python .venv/Scripts/python.exe "faster-whisper>=1.1.1" "onnxruntime>=1.20.1" "opencv-python-headless>=4.10.0" "numpy>=1.26.4,<2.3.0" "scipy>=1.13.0" "huggingface-hub>=0.27.0"
+uv pip install --python .venv/Scripts/python.exe -r requirements-cpu.lock.txt
 ```
 
 ### Passo 3.3 — Baixar Modelos Locais (ONNX + Whisper)
@@ -72,7 +72,7 @@ npm run install:plugins
   1. Abra o **Adobe UXP Developer Tool**.
   2. Clique em **Add Plugin** e selecione `uxp-plugin/manifest.json`.
   3. Clique em **Load** com o Premiere aberto (**Janela → Plug-ins UXP → Premiere Super MCP UXP**).
-  4. O painel UXP faz **auto-pareamento automático** via loopback (`127.0.0.1:7778`) — não é necessário copiar tokens manualmente.
+  4. Para autenticar o painel UXP com segurança, abra o painel CEP **Premiere Super MCP** → aba **Ponte & Diagnóstico** → clique em **Copiar Token UXP**, cole no campo **Token Local** do painel UXP e clique em **Conectar** (ele fica salvo localmente para as próximas sessões).
 
 ---
 

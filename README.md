@@ -2,7 +2,7 @@
 
 Servidor **MCP (Model Context Protocol)** unificado e de alta performance para **Adobe Premiere Pro 26.5+** (com suporte nativo ao **Premiere Pro 27.0** pronto em *standby*), combinando:
 
-- **100% das ferramentas e permissões liberadas** (`inspect`, `edit`, `export`, `filesystem`, `unsafe-script` e ações entre extensões) sobre o ecossistema CEP + UXP (`550+` ferramentas compatíveis).
+- **Permissões seguras por padrão + modo avançado sob demanda:** ativa `inspect`, `edit`, `export` e `filesystem` no ecossistema CEP + UXP (`560+` ferramentas compatíveis), mantendo `unsafe-script` (`execute_extendscript`) **desligado por padrão** contra *prompt injection* e ativável a qualquer momento com `SUPER_ENABLE_UNSAFE_SCRIPT=1`.
 - **Roteamento Inteligente Nativo ↔ Local:** prioriza sempre o caminho mais rápido e leve — usa APIs nativas offline do Premiere quando disponíveis (ex.: *Speech-to-Text* nativo via UXP no 26.5+) e alterna automaticamente para o **Motor Local de GPU/CPU** quando necessário.
 - **Consumo Zero em Standby (0 MB VRAM / 0% CPU):** nenhum modelo fica residente na placa de vídeo enquanto você edita. Os workers locais sobem sob demanda, processam apenas o trecho cortado (`in` → `out`) do clipe e liberam 100% da VRAM imediatamente ao terminar.
 - **Perfis Adaptativos de Hardware (`auto`, `rtx_8gb`, `low_vram`, `cpu_only`):** otimizado para placas NVIDIA RTX (CUDA + NVENC), com *fallback* automático para placas de 4–6 GB ou PCs sem GPU dedicada.
@@ -77,11 +77,15 @@ Aponte o seu `mcp_config.json` para o `dist/index.js` local:
       "command": "node",
       "args": [
         "CAMINHO_COMPLETO_DO_REPO/dist/index.js"
-      ]
+      ],
+      "env": {
+        "SUPER_ENABLE_UNSAFE_SCRIPT": "0"
+      }
     }
   }
 }
 ```
+> Mude `"SUPER_ENABLE_UNSAFE_SCRIPT"` para `"1"` apenas quando quiser habilitar execução livre de ExtendScript (`execute_extendscript`).
 
 ---
 

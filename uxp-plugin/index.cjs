@@ -79,28 +79,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   try { await commandRegistry.initialize(); } catch (error) { setStatus(error.message || String(error)); }
   renderWorkspaceStatus();
   restoreBridgeSession();
-  await autoPairWithLocalServer();
   renderSuperFeatureMatrix();
   subscribeHostEvents();
   connect();
   startFallbackPolling();
 });
-
-async function autoPairWithLocalServer() {
-  try {
-    const tokenEl = document.getElementById("bridge-token");
-    const urlEl = document.getElementById("bridge-url");
-    if (tokenEl && tokenEl.value && tokenEl.value.trim().length >= 16) return;
-    const res = await fetch("http://127.0.0.1:7778/pair-uxp");
-    if (!res || !res.ok) return;
-    const data = await res.json();
-    if (data && data.ok && typeof data.token === "string") {
-      if (urlEl && data.wsUrl) urlEl.value = data.wsUrl;
-      if (tokenEl) tokenEl.value = data.token;
-      persistBridgeSession(urlEl ? urlEl.value : data.wsUrl, data.token);
-    }
-  } catch (_) {}
-}
 
 function renderSuperFeatureMatrix() {
   const el = document.getElementById("featureMatrix");

@@ -26,15 +26,15 @@
       </div>
     </div>
 
-    <details class="card">
-      <summary class="small-title">Conexão Local (Auto-Pareada)</summary>
+    <details class="card" open>
+      <summary class="small-title">Conexão Local Autenticada</summary>
       <div class="adv-fields">
         <label for="bridge-url">WebSocket</label>
         <input id="bridge-url" type="text" value="ws://127.0.0.1:7777/uxp" />
         <label for="bridge-token">Token Local</label>
-        <input id="bridge-token" type="password" value="" placeholder="Auto-pareado via 127.0.0.1:7778" />
+        <input id="bridge-token" type="password" value="" placeholder="Copie no painel CEP e cole aqui" />
         <div class="actions">
-          <button id="connect" type="button">Reconectar</button>
+          <button id="connect" type="button">Conectar</button>
           <button id="refresh" type="button">Atualizar</button>
         </div>
       </div>

@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { createServer, IncomingMessage, Server, ServerResponse } from "node:http";
 import { spawn } from "node:child_process";
 import type { BridgeOptions } from "premiere-pro-mcp/dist/bridge/file-bridge.js";
@@ -9,27 +10,51 @@ import {
   ensureWorkspacePaths,
   HardwareProfileName,
   loadOrCreateBridgeConfig,
+  sanitizeProfileId,
   updateBridgeConfig,
 } from "./workspace.js";
 
 const LOOPBACK = "127.0.0.1";
 
-function isAllowedPanelOrigin(req: IncomingMessage): boolean {
-  const origin = req.headers.origin;
-  // CEP / UXP panels send no Origin, "null", "file://", or "uxp://"
-  if (!origin || origin === "null" || origin.startsWith("file://") || origin.startsWith("uxp://")) {
-    return true;
-  }
-  return false;
+function isValidLoopbackHost(req: IncomingMessage, expectedPort: number): boolean {
+  const host = req.headers.host;
+  if (typeof host !== "string" || !host) return false;
+  const normalized = host.trim().toLowerCase();
+  return normalized === `127.0.0.1:${expectedPort}` || normalized === `localhost:${expectedPort}`;
 }
 
-function writeJson(res: ServerResponse, status: number, body: unknown, originHeader?: string): void {
+function isNonBrowserRequest(req: IncomingMessage): boolean {
+  // Block any web page / sandboxed iframe request carrying browser Origin or Sec-Fetch-* metadata.
+  // The CEP panel talks over Node's http module (no Origin, no Sec-Fetch-* headers).
+  const origin = req.headers.origin;
+  if (origin !== undefined) {
+    return false;
+  }
+  const secFetchSite = req.headers["sec-fetch-site"];
+  if (secFetchSite !== undefined && secFetchSite !== "none") {
+    return false;
+  }
+  return true;
+}
+
+function verifyControlToken(provided: string | string[] | undefined, expected: string): boolean {
+  if (typeof provided !== "string" || !expected) return false;
+  const a = Buffer.from(provided.trim(), "utf8");
+  const b = Buffer.from(expected, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function rejectEarly(req: IncomingMessage, res: ServerResponse, status: number, errorMsg: string): void {
+  req.resume();
+  writeJson(res, status, { ok: false, error: errorMsg });
+}
+
+function writeJson(res: ServerResponse, status: number, body: unknown): void {
+  if (res.headersSent) return;
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
-    ...(originHeader ? { "Access-Control-Allow-Origin": originHeader } : {}),
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, X-Super-Control-Token",
+    "X-Content-Type-Options": "nosniff",
   });
   res.end(JSON.stringify(body));
 }
@@ -37,23 +62,36 @@ function writeJson(res: ServerResponse, status: number, body: unknown, originHea
 function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     let raw = "";
+    let rejected = false;
     req.setEncoding("utf8");
     req.on("data", (chunk: string) => {
+      if (rejected) return;
       raw += chunk;
       if (raw.length > 64 * 1024) {
+        rejected = true;
+        reject(new Error("Payload exceeds 64 KiB limit"));
         req.destroy();
-        reject(new Error("Payload too large"));
       }
     });
     req.on("end", () => {
+      if (rejected) return;
       if (!raw.trim()) return resolve({});
       try {
-        resolve(JSON.parse(raw) as Record<string, unknown>);
-      } catch (e) {
-        reject(e);
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return reject(new Error("JSON body must be an object"));
+        }
+        resolve(parsed as Record<string, unknown>);
+      } catch {
+        reject(new Error("Malformed JSON body"));
       }
     });
-    req.on("error", reject);
+    req.on("error", (err) => {
+      if (!rejected) {
+        rejected = true;
+        reject(err);
+      }
+    });
   });
 }
 
@@ -71,10 +109,15 @@ export function openFolderInExplorer(folderPath: string): void {
 }
 
 /**
- * Starts a strictly loopback-only (127.0.0.1) control endpoint used ONLY by the
- * Premiere Pro CEP & UXP workspace panels to show live GPU/CPU queue progress,
- * switch Client Profile / Hardware Profile, cancel jobs, and open workspace folders.
- * Rejects any browser web origin to prevent CSRF / DNS rebinding.
+ * Starts a strictly loopback-only (127.0.0.1) authenticated control endpoint for the local CEP panel.
+ *
+ * Security invariants:
+ * - Binds strictly to 127.0.0.1.
+ * - Enforces exact Host header (127.0.0.1:<port> or localhost:<port>) to defeat DNS rebinding.
+ * - Emits NO CORS headers and rejects any request carrying browser Origin / cross-site Sec-Fetch headers.
+ * - Requires timing-safe X-Super-Control-Token authentication on ALL routes (GET and POST).
+ * - Never exposes the secret token over HTTP (manual copy from local CEP panel only).
+ * - Wraps the entire request lifecycle in try/catch so malformed inputs never crash the process.
  */
 export async function startLocalPanelControlServer(opts: {
   port: number;
@@ -83,32 +126,32 @@ export async function startLocalPanelControlServer(opts: {
   uxpBridge?: UxpWebSocketBridge;
 }): Promise<Server | null> {
   const server = createServer(async (req, res) => {
-    if (!isAllowedPanelOrigin(req)) {
-      writeJson(res, 403, { ok: false, error: "Web browser origins are not permitted" });
-      return;
-    }
-    const allowOrigin = req.headers.origin ?? "*";
-    if (req.method === "OPTIONS") {
-      writeJson(res, 200, { ok: true }, allowOrigin);
-      return;
-    }
+    try {
+      if (!isValidLoopbackHost(req, opts.port)) {
+        rejectEarly(req, res, 403, "Forbidden Host header");
+        return;
+      }
 
-    const url = new URL(req.url ?? "/", `http://${LOOPBACK}`);
-    const paths = ensureWorkspacePaths();
-    const cfg = loadOrCreateBridgeConfig(paths);
+      if (req.method === "OPTIONS" || !isNonBrowserRequest(req)) {
+        rejectEarly(req, res, 403, "Browser origins and CORS preflights are forbidden");
+        return;
+      }
 
-    // Require shared token for mutating POST actions or pairing sensitive fields
-    const headerToken = req.headers["x-super-control-token"];
-    const hasValidToken = typeof headerToken === "string" && headerToken === cfg.uxpToken;
+      const paths = ensureWorkspacePaths();
+      const cfg = loadOrCreateBridgeConfig(paths);
 
-    if (req.method === "GET" && url.pathname === "/status") {
-      const queueStatus = opts.queue.getStatus();
-      const profiles = listClientProfiles();
-      const uxpState = opts.uxpBridge?.getState();
-      writeJson(
-        res,
-        200,
-        {
+      if (!verifyControlToken(req.headers["x-super-control-token"], cfg.uxpToken)) {
+        rejectEarly(req, res, 401, "Missing or invalid X-Super-Control-Token");
+        return;
+      }
+
+      const url = new URL(req.url ?? "/", `http://${LOOPBACK}:${opts.port}`);
+
+      if (req.method === "GET" && url.pathname === "/status") {
+        const queueStatus = opts.queue.getStatus();
+        const profiles = listClientProfiles();
+        const uxpState = opts.uxpBridge?.getState();
+        writeJson(res, 200, {
           ok: true,
           uxpPort: cfg.uxpPort,
           uxpConnected: Boolean(uxpState?.connected),
@@ -117,85 +160,104 @@ export async function startLocalPanelControlServer(opts: {
           activeClientProfile: profiles.activeProfileId,
           profiles: profiles.profiles.map((p) => ({ id: p.id, name: p.name })),
           queue: queueStatus,
-        },
-        allowOrigin,
-      );
-      return;
-    }
-
-    // Pairing endpoint only allowed from UXP/file null-origin loopback plugin
-    if (req.method === "GET" && url.pathname === "/pair-uxp") {
-      if (req.headers.origin && !req.headers.origin.startsWith("uxp://") && req.headers.origin !== "null") {
-        writeJson(res, 403, { ok: false, error: "Pairing restricted to local UXP runtime" });
+        });
         return;
       }
-      writeJson(
-        res,
-        200,
-        {
+
+      if (req.method === "POST" && url.pathname === "/config") {
+        let body: Record<string, unknown>;
+        try {
+          body = await readJsonBody(req);
+        } catch (parseErr) {
+          writeJson(res, 400, { ok: false, error: (parseErr as Error).message });
+          return;
+        }
+
+        const validHw: HardwareProfileName[] = ["auto", "rtx_8gb", "low_vram", "cpu_only"];
+        const patch: Partial<{ hardwareProfile: HardwareProfileName; activeClientProfile: string | null }> = {};
+
+        if (body.hardwareProfile !== undefined) {
+          if (typeof body.hardwareProfile !== "string" || !validHw.includes(body.hardwareProfile as HardwareProfileName)) {
+            writeJson(res, 400, { ok: false, error: "Invalid hardwareProfile" });
+            return;
+          }
+          patch.hardwareProfile = body.hardwareProfile as HardwareProfileName;
+        }
+
+        if (body.activeClientProfile !== undefined) {
+          if (body.activeClientProfile === null || body.activeClientProfile === "") {
+            patch.activeClientProfile = null;
+          } else if (typeof body.activeClientProfile === "string") {
+            try {
+              patch.activeClientProfile = sanitizeProfileId(body.activeClientProfile);
+            } catch (idErr) {
+              writeJson(res, 400, { ok: false, error: (idErr as Error).message });
+              return;
+            }
+          } else {
+            writeJson(res, 400, { ok: false, error: "Invalid activeClientProfile type" });
+            return;
+          }
+        }
+
+        const updated = updateBridgeConfig(patch, paths);
+        writeJson(res, 200, {
           ok: true,
-          wsUrl: `ws://127.0.0.1:${cfg.uxpPort}/uxp`,
-          token: cfg.uxpToken,
-        },
-        allowOrigin,
-      );
-      return;
-    }
-
-    if (req.method === "POST" && url.pathname === "/config") {
-      if (!hasValidToken && req.headers.origin && !req.headers.origin.startsWith("file://") && !req.headers.origin.startsWith("uxp://") && req.headers.origin !== "null") {
-        writeJson(res, 401, { ok: false, error: "Unauthorized" }, allowOrigin);
+          hardwareProfile: updated.hardwareProfile,
+          activeClientProfile: updated.activeClientProfile,
+        });
         return;
       }
-      const body = await readJsonBody(req);
-      const validHw: HardwareProfileName[] = ["auto", "rtx_8gb", "low_vram", "cpu_only"];
-      const patch: Partial<{ hardwareProfile: HardwareProfileName; activeClientProfile: string | null }> = {};
-      if (typeof body.hardwareProfile === "string" && validHw.includes(body.hardwareProfile as HardwareProfileName)) {
-        patch.hardwareProfile = body.hardwareProfile as HardwareProfileName;
+
+      if (req.method === "POST" && url.pathname === "/cancel-job") {
+        let body: Record<string, unknown>;
+        try {
+          body = await readJsonBody(req);
+        } catch (parseErr) {
+          writeJson(res, 400, { ok: false, error: (parseErr as Error).message });
+          return;
+        }
+        const cancelled = typeof body.jobId === "string" ? opts.queue.cancel(body.jobId) : false;
+        writeJson(res, 200, { ok: true, cancelled });
+        return;
       }
-      if (body.activeClientProfile === null || typeof body.activeClientProfile === "string") {
-        patch.activeClientProfile = body.activeClientProfile;
+
+      if (req.method === "POST" && url.pathname === "/open-folder") {
+        let body: Record<string, unknown>;
+        try {
+          body = await readJsonBody(req);
+        } catch (parseErr) {
+          writeJson(res, 400, { ok: false, error: (parseErr as Error).message });
+          return;
+        }
+        const targetMap: Record<string, string> = {
+          root: paths.root,
+          profiles: paths.profiles,
+          masks: paths.masksOut,
+          captions: paths.captionsOut,
+          transcripts: paths.transcriptsOut,
+          models: paths.models,
+        };
+        const key = typeof body.folder === "string" && Object.hasOwn(targetMap, body.folder) ? body.folder : "root";
+        openFolderInExplorer(targetMap[key]);
+        writeJson(res, 200, { ok: true, opened: key });
+        return;
       }
-      const updated = updateBridgeConfig(patch, paths);
-      writeJson(res, 200, { ok: true, hardwareProfile: updated.hardwareProfile, activeClientProfile: updated.activeClientProfile }, allowOrigin);
-      return;
-    }
 
-    if (req.method === "POST" && url.pathname === "/cancel-job") {
-      const body = await readJsonBody(req);
-      const cancelled = typeof body.jobId === "string" ? opts.queue.cancel(body.jobId) : false;
-      writeJson(res, 200, { ok: true, cancelled }, allowOrigin);
-      return;
-    }
+      if (req.method === "GET" && url.pathname === "/capabilities") {
+        const caps = await probePremiereCapabilities(opts.bridgeOptions, opts.uxpBridge);
+        writeJson(res, 200, { ok: true, capabilities: caps });
+        return;
+      }
 
-    if (req.method === "POST" && url.pathname === "/open-folder") {
-      const body = await readJsonBody(req);
-      const targetMap: Record<string, string> = {
-        root: paths.root,
-        profiles: paths.profiles,
-        masks: paths.masksOut,
-        captions: paths.captionsOut,
-        transcripts: paths.transcriptsOut,
-        models: paths.models,
-      };
-      const key = typeof body.folder === "string" && targetMap[body.folder] ? body.folder : "root";
-      openFolderInExplorer(targetMap[key]);
-      writeJson(res, 200, { ok: true, opened: key }, allowOrigin);
-      return;
+      writeJson(res, 404, { ok: false, error: "Not found" });
+    } catch {
+      writeJson(res, 500, { ok: false, error: "Internal control server error" });
     }
-
-    if (req.method === "GET" && url.pathname === "/capabilities") {
-      const caps = await probePremiereCapabilities(opts.bridgeOptions, opts.uxpBridge);
-      writeJson(res, 200, { ok: true, capabilities: caps }, allowOrigin);
-      return;
-    }
-
-    writeJson(res, 404, { ok: false, error: "Not found" }, allowOrigin);
   });
 
   return new Promise((resolve) => {
     server.once("error", () => {
-      // Another MCP instance already serves the control port — non-fatal!
       resolve(null);
     });
     server.listen(opts.port, LOOPBACK, () => {

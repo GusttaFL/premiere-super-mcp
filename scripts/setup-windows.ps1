@@ -22,16 +22,16 @@ if (-not (Test-Path ".venv\Scripts\python.exe")) {
 
 $hasNvidia = [bool](Get-Command nvidia-smi -ErrorAction SilentlyContinue)
 if ($hasNvidia) {
-  Write-Host "      GPU NVIDIA detectada -> instalando aceleração CUDA 12 + fallback CPU..." -ForegroundColor Green
-  & $uvExe pip install --python ".venv\Scripts\python.exe" "faster-whisper>=1.1.1" "opencv-python-headless>=4.10.0" "numpy>=1.26.4,<2.3.0" "scipy>=1.13.0" "huggingface-hub>=0.27.0" "nvidia-cublas-cu12>=12.4.0" "nvidia-cudnn-cu12>=9.1.0" "nvidia-cublas" "nvidia-cudnn-cu13" "nvidia-cuda-runtime" "nvidia-cufft" "nvidia-curand"
+  Write-Host "      GPU NVIDIA detectada -> instalando versões fixadas (requirements.lock.txt)..." -ForegroundColor Green
+  & $uvExe pip install --python ".venv\Scripts\python.exe" -r "requirements.lock.txt"
   & $uvExe pip uninstall --python ".venv\Scripts\python.exe" onnxruntime
-  & $uvExe pip install --python ".venv\Scripts\python.exe" --no-deps "onnxruntime-gpu>=1.20.1"
+  & $uvExe pip install --python ".venv\Scripts\python.exe" --no-deps "onnxruntime-gpu==1.32.0"
 } else {
-  Write-Host "      Sem GPU NVIDIA detectada -> instalando modo otimizado CPU..." -ForegroundColor Green
-  & $uvExe pip install --python ".venv\Scripts\python.exe" "faster-whisper>=1.1.1" "onnxruntime>=1.20.1" "opencv-python-headless>=4.10.0" "numpy>=1.26.4,<2.3.0" "scipy>=1.13.0" "huggingface-hub>=0.27.0"
+  Write-Host "      Sem GPU NVIDIA detectada -> instalando versões fixadas CPU (requirements-cpu.lock.txt)..." -ForegroundColor Green
+  & $uvExe pip install --python ".venv\Scripts\python.exe" -r "requirements-cpu.lock.txt"
 }
 
-Write-Host "[3/4] Baixando modelos leves ONNX e faster-whisper em Documentos\PremiereSuperMCP\models..." -ForegroundColor Yellow
+Write-Host "[3/4] Baixando e verificando hashes SHA-256 dos modelos locais..." -ForegroundColor Yellow
 & ".venv\Scripts\python.exe" download_models.py
 Pop-Location
 

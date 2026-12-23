@@ -2,7 +2,7 @@
   "manifestVersion": 5,
   "id": "com.supermcp.premiere.uxp",
   "name": "Premiere Super MCP UXP",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "main": "index.html",
   "host": {
     "app": "premierepro",
@@ -33,12 +33,8 @@
     "localFileSystem": "request",
     "network": {
       "domains": [
-        "http://127.0.0.1:7777",
         "ws://127.0.0.1:7777",
-        "http://127.0.0.1:7778",
-        "http://localhost:7777",
-        "ws://localhost:7777",
-        "http://localhost:7778"
+        "ws://localhost:7777"
       ]
     }
   }
