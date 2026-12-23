@@ -1,0 +1,141 @@
+#!/usr/bin/env node
+import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
+import { spawnSync } from "node:child_process";
+import path from "node:path";
+import { cleanupTempDirAtStartup } from "premiere-pro-mcp/dist/bridge/file-bridge.js";
+import { UxpWebSocketBridge } from "premiere-pro-mcp/dist/bridge/uxp-websocket-bridge.js";
+import { createServer } from "premiere-pro-mcp/dist/server.js";
+import { startLocalPanelControlServer } from "./control-server.js";
+import { probeLiveHardware, LocalWorkerQueueManager, resolveWorkerPythonPath } from "./queue-manager.js";
+import { registerSuperTools } from "./super-tools.js";
+import { ensureWorkspacePaths, loadOrCreateBridgeConfig, REPO_ROOT } from "./workspace.js";
+
+// Enable FULL permissions across all inherited premiere-pro-mcp tools + compact schema to save tokens
+if (!process.env.PREMIERE_MCP_CAPABILITIES) {
+  process.env.PREMIERE_MCP_CAPABILITIES = "inspect,edit,export,filesystem,unsafe-script";
+}
+if (!process.env.PREMIERE_MCP_EXTENSION_ACTIONS) {
+  process.env.PREMIERE_MCP_EXTENSION_ACTIONS = "1";
+}
+if (!process.env.PREMIERE_MCP_SCHEMA_PROFILE) {
+  process.env.PREMIERE_MCP_SCHEMA_PROFILE = "compact";
+}
+
+const cliArgs = process.argv.slice(2);
+
+async function runDoctor(): Promise<void> {
+  const paths = ensureWorkspacePaths();
+  const cfg = loadOrCreateBridgeConfig(paths);
+  const hw = probeLiveHardware();
+  const py = resolveWorkerPythonPath();
+  const pyCheck = spawnSync(py, ["--version"], { encoding: "utf8", windowsHide: true });
+
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        name: "premiere-super-mcp",
+        version: "1.0.0",
+        authorities: process.env.PREMIERE_MCP_CAPABILITIES?.split(","),
+        schemaProfile: process.env.PREMIERE_MCP_SCHEMA_PROFILE,
+        workspaceRoot: paths.root,
+        uxpPort: cfg.uxpPort,
+        controlPort: cfg.controlPort,
+        pythonWorker: {
+          executable: py,
+          version: pyCheck.stdout?.trim() || pyCheck.stderr?.trim() || "unavailable",
+        },
+        hardware: hw,
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+if (cliArgs.includes("--help") || cliArgs.includes("-h")) {
+  console.log(`
+premiere-super-mcp v1.0.0 — Unified Premiere Pro 26.5 + 27.0 (Standby) + Local GPU/CPU MCP
+
+Usage:
+  premiere-super-mcp                   Start unified MCP server over stdio
+  premiere-super-mcp --doctor          Run privacy-safe local hardware & environment check
+  premiere-super-mcp --install-plugins Install compact CEP & UXP plugins for Premiere Pro
+  premiere-super-mcp --version         Print version
+`);
+  process.exit(0);
+}
+
+if (cliArgs.includes("--version") || cliArgs.includes("-v")) {
+  console.log("1.0.0");
+  process.exit(0);
+}
+
+if (cliArgs.includes("--doctor")) {
+  await runDoctor();
+  process.exit(0);
+}
+
+if (cliArgs.includes("--install-plugins")) {
+  const installerScript = path.join(REPO_ROOT, "scripts", "install-plugins.mjs");
+  const res = spawnSync(process.execPath, [installerScript], { stdio: "inherit" });
+  process.exit(res.status ?? 0);
+}
+
+// Main stdio MCP Server startup
+async function main(): Promise<void> {
+  const paths = ensureWorkspacePaths();
+  const cfg = loadOrCreateBridgeConfig(paths);
+
+  process.env.PREMIERE_UXP_TOKEN = cfg.uxpToken;
+  process.env.PREMIERE_UXP_PORT = String(cfg.uxpPort);
+
+  const bridgeOptions = {
+    tempDir: cfg.cepTempDir,
+    timeoutMs: Number(process.env.PREMIERE_TIMEOUT_MS ?? 45_000) || 45_000,
+  };
+
+  cleanupTempDirAtStartup(bridgeOptions);
+
+  const uxpBridge = new UxpWebSocketBridge({
+    token: cfg.uxpToken,
+    port: cfg.uxpPort,
+    tempDir: cfg.cepTempDir,
+    requestTimeoutMs: 120_000,
+  });
+
+  // Bind UXP WebSocket on 127.0.0.1:7777 (non-fatal if another stdio instance holds it; .claim() hands off on demand)
+  await uxpBridge.start().catch(() => undefined);
+
+  const queue = new LocalWorkerQueueManager();
+
+  // Bind loopback control endpoint on 127.0.0.1:7778 for the Premiere Workspace UI panel
+  await startLocalPanelControlServer({
+    port: cfg.controlPort,
+    queue,
+    bridgeOptions,
+    uxpBridge,
+  });
+
+  // Create base server inheriting ALL 453 core + unsafe-script + 98 UXP + extension tools
+  const server = createServer(bridgeOptions, {
+    uxpBridge,
+    schemaProfile: "compact",
+    bridgeMode: "auto",
+  });
+
+  // Register our 11 new hybrid & local GPU/CPU Super Tools
+  registerSuperTools(server, {
+    bridgeOptions,
+    uxpBridge,
+    queue,
+  });
+
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+main().catch((err) => {
+  process.stderr.write(`[premiere-super-mcp] Fatal startup error: ${(err as Error).stack || err}\n`);
+  process.exit(1);
+});

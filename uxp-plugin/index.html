@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <title>Premiere Super MCP UXP</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <main class="uxp-panel">
+    <div class="header-row">
+      <strong>Super MCP • UXP</strong>
+      <span id="status" class="status-pill">Conectando...</span>
+    </div>
+
+    <div id="standby27Box" class="card">
+      <div class="small-title">Recursos Nativos</div>
+      <div id="featureMatrix" class="muted-text">Detectando APIs 26.5 / 27.0...</div>
+    </div>
+
+    <div class="card">
+      <div class="small-title">Pasta Autorizada (UXP)</div>
+      <div id="workspace-status" class="muted-text">Nenhuma pasta selecionada</div>
+      <div class="actions">
+        <button id="choose-workspace" type="button">Autorizar Pasta</button>
+        <button id="revoke-workspace" type="button">Limpar</button>
+      </div>
+    </div>
+
+    <details class="card">
+      <summary class="small-title">Conexão Local (Auto-Pareada)</summary>
+      <div class="adv-fields">
+        <label for="bridge-url">WebSocket</label>
+        <input id="bridge-url" type="text" value="ws://127.0.0.1:7777/uxp" />
+        <label for="bridge-token">Token Local</label>
+        <input id="bridge-token" type="password" value="" placeholder="Auto-pareado via 127.0.0.1:7778" />
+        <div class="actions">
+          <button id="connect" type="button">Reconectar</button>
+          <button id="refresh" type="button">Atualizar</button>
+        </div>
+      </div>
+    </details>
+  </main>
+
+  <script src="protocol.cjs"></script>
+  <script src="operation-ledger.cjs"></script>
+  <script src="transcript.cjs"></script>
+  <script src="transcript-import.cjs"></script>
+  <script src="workspace.cjs"></script>
+  <script src="events.cjs"></script>
+  <script src="workflows.cjs"></script>
+  <script src="next-workflows.cjs"></script>
+  <script src="advanced-workflows.cjs"></script>
+  <script src="dialogue-workflows.cjs"></script>
+  <script src="slip-workflows.cjs"></script>
+  <script src="slide-workflows.cjs"></script>
+  <script src="clone-workflows.cjs"></script>
+  <script src="copy-clips-workflows.cjs"></script>
+  <script src="unnest-workflows.cjs"></script>
+  <script src="ripple-delete-workflows.cjs"></script>
+  <script src="timeline-source-label-workflows.cjs"></script>
+  <script src="sequence-preview-frame-workflows.cjs"></script>
+  <script src="source-media-provenance-workflows.cjs"></script>
+  <script src="source-proxy-workflows.cjs"></script>
+  <script src="effect-parameter-catalog-workflows.cjs"></script>
+  <script src="object-mask-audit-workflows.cjs"></script>
+  <script src="frame-time.cjs"></script>
+  <script src="tick-time-arithmetic-workflows.cjs"></script>
+  <script src="unique-identity-workflows.cjs"></script>
+  <script src="hybrid-benchmark.cjs"></script>
+  <script src="commands.cjs"></script>
+  <script src="super-uxp-extensions.cjs"></script>
+  <script src="index.cjs"></script>
+</body>
+</html>

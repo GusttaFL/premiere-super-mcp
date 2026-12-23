@@ -1,0 +1,49 @@
+{
+  "id": "example-reels-dinamico",
+  "name": "Exemplo — Reels / Shorts Dinâmico (9:16)",
+  "description": "Perfil rápido para vídeos curtos verticais com cortes secos de silêncio, legendas curtas e punch-in.",
+  "format": {
+    "aspect": "9:16",
+    "width": 1080,
+    "height": 1920,
+    "fps": 30
+  },
+  "captions": {
+    "mode": "native_or_mogrt27",
+    "language": "pt-BR",
+    "wordsPerCue": 3,
+    "maxCharsPerLine": 20,
+    "maxLines": 1,
+    "uppercase": true,
+    "removeFillers": true,
+    "typography": {
+      "fontFamily": "Montserrat",
+      "fontStyle": "Black",
+      "fontSize": 78,
+      "fillColor": "#FFFFFF",
+      "highlightColor": "#FFD400",
+      "strokeColor": "#000000",
+      "strokeWidth": 10,
+      "safeZoneY": 0.72
+    }
+  },
+  "editing": {
+    "silenceCut": {
+      "enabled": true,
+      "noiseDb": -34,
+      "minSilenceSeconds": 0.35,
+      "paddingSeconds": 0.06
+    },
+    "punchInZoom": {
+      "enabled": true,
+      "everySeconds": 7,
+      "scaleFrom": 100,
+      "scaleTo": 112
+    },
+    "autoReframeFaceTrack": true
+  },
+  "audio": {
+    "targetLufs": -14,
+    "musicDuckingDb": -16
+  }
+}

@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <title>Premiere Super MCP</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="panel">
+    <header class="topbar">
+      <div class="brand">
+        <span id="cepDot" class="dot waiting"></span>
+        <span class="title">Super MCP</span>
+      </div>
+      <div class="badges">
+        <span id="verBadge" class="badge">PPRO --</span>
+        <span id="uxpBadge" class="badge muted" title="Status da ponte UXP 26.5 / 27.0">UXP</span>
+      </div>
+    </header>
+
+    <section class="card compact">
+      <div class="field-row">
+        <label for="profileSelect">Cliente</label>
+        <select id="profileSelect" title="Perfil de estilo ativo">
+          <option value="">Carregando...</option>
+        </select>
+      </div>
+      <div class="field-row">
+        <label for="hwSelect">Hardware</label>
+        <select id="hwSelect" title="Modo de uso local da GPU/CPU">
+          <option value="auto">Auto (VRAM Dinâmico)</option>
+          <option value="rtx_8gb">RTX 8GB (CUDA + NVENC)</option>
+          <option value="low_vram">Low VRAM (4-6 GB)</option>
+          <option value="cpu_only">CPU Only (0 VRAM)</option>
+        </select>
+      </div>
+    </section>
+
+    <section class="card queue-card">
+      <div class="queue-header">
+        <span class="section-label">Motor Local (GPU / CPU)</span>
+        <span id="queueSummary" class="queue-pill idle">Ocioso • 0 MB VRAM</span>
+      </div>
+      <div id="activeJobBox" class="job-box hidden">
+        <div class="job-top">
+          <span id="jobName" class="job-name">Processando...</span>
+          <button id="btnCancelJob" class="btn-mini danger" type="button">Cancelar</button>
+        </div>
+        <div class="progress-track">
+          <div id="jobBar" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <div id="jobMsg" class="job-msg">Iniciando...</div>
+      </div>
+    </section>
+
+    <section class="folders">
+      <button class="btn-folder" type="button" data-folder="root" title="Abrir pasta principal em Documentos">Pasta MCP</button>
+      <button class="btn-folder" type="button" data-folder="profiles" title="Abrir perfis de clientes">Perfis</button>
+      <button class="btn-folder" type="button" data-folder="masks" title="Abrir máscaras IA geradas">Masks</button>
+      <button class="btn-folder" type="button" data-folder="captions" title="Abrir legendas SRT/VTT">Legendas</button>
+    </section>
+
+    <details class="drawer">
+      <summary>
+        <span>Ponte &amp; Diagnóstico (<span id="cmdCount">0</span> cmds)</span>
+      </summary>
+      <div class="drawer-body">
+        <div class="btn-row">
+          <button id="btnToggleBridge" class="btn-mini" type="button">Reiniciar Ponte</button>
+          <button id="btnRefreshProfiles" class="btn-mini" type="button">Recarregar Perfis</button>
+        </div>
+        <div id="standbyNote" class="note">27.0 Standby: ClipSpeed &amp; MogrtText prontos.</div>
+        <div id="log" class="log"></div>
+      </div>
+    </details>
+  </div>
+
+  <script src="./CSInterface.js"></script>
+  <script src="./bridge-directory-security.cjs"></script>
+  <script src="./panel-commands.cjs"></script>
+  <script src="./main.js"></script>
+</body>
+</html>

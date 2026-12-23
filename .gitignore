@@ -1,0 +1,60 @@
+# Secrets, environment & local runtime state
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+.runtime/
+bridge-config.json
+*token*
+!*token*.ts
+!*token*.js
+!*token*.cjs
+!*token*.md
+
+# User & machine-specific data (never commit personal/client data)
+workspace/
+outputs/
+cache/
+logs/
+models/
+*.onnx
+*.pt
+*.pth
+*.bin
+*.safetensors
+profiles/*.json
+!profiles/example-*.json
+
+# Node / TypeScript
+node_modules/
+dist/
+npm-debug.log*
+*.tsbuildinfo
+
+# Python / uv
+local-worker/.venv/
+__pycache__/
+*.py[cod]
+.uv-cache/
+
+# Premiere / Media artifacts
+*.prproj
+*.mogrt
+*.epr
+*.sqpreset
+*.mp4
+*.mov
+*.wav
+*.mp3
+*.aac
+*.srt
+*.vtt
+*.ttml
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini

@@ -1,0 +1,49 @@
+{
+  "id": "example-youtube-clean",
+  "name": "Exemplo — YouTube Horizontal Clean (16:9)",
+  "description": "Perfil equilibrado para vídeos longos e institucionais com pausas naturais e legendas padrão broadcast/web.",
+  "format": {
+    "aspect": "16:9",
+    "width": 1920,
+    "height": 1080,
+    "fps": 24
+  },
+  "captions": {
+    "mode": "native",
+    "language": "pt-BR",
+    "wordsPerCue": 7,
+    "maxCharsPerLine": 38,
+    "maxLines": 2,
+    "uppercase": false,
+    "removeFillers": true,
+    "typography": {
+      "fontFamily": "Inter",
+      "fontStyle": "Bold",
+      "fontSize": 52,
+      "fillColor": "#FFFFFF",
+      "highlightColor": "#38BDF8",
+      "strokeColor": "#000000",
+      "strokeWidth": 6,
+      "safeZoneY": 0.86
+    }
+  },
+  "editing": {
+    "silenceCut": {
+      "enabled": true,
+      "noiseDb": -38,
+      "minSilenceSeconds": 0.65,
+      "paddingSeconds": 0.12
+    },
+    "punchInZoom": {
+      "enabled": false,
+      "everySeconds": 15,
+      "scaleFrom": 100,
+      "scaleTo": 108
+    },
+    "autoReframeFaceTrack": false
+  },
+  "audio": {
+    "targetLufs": -14,
+    "musicDuckingDb": -18
+  }
+}

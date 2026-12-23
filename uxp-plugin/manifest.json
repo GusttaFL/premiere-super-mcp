@@ -1,0 +1,45 @@
+{
+  "manifestVersion": 5,
+  "id": "com.supermcp.premiere.uxp",
+  "name": "Premiere Super MCP UXP",
+  "version": "1.0.0",
+  "main": "index.html",
+  "host": {
+    "app": "premierepro",
+    "minVersion": "26.0.0"
+  },
+  "entrypoints": [
+    {
+      "type": "panel",
+      "id": "mcpBridgePanel",
+      "label": {
+        "default": "Premiere Super MCP UXP"
+      },
+      "minimumSize": {
+        "width": 220,
+        "height": 180
+      },
+      "preferredDockedSize": {
+        "width": 270,
+        "height": 300
+      },
+      "preferredFloatingSize": {
+        "width": 320,
+        "height": 360
+      }
+    }
+  ],
+  "requiredPermissions": {
+    "localFileSystem": "request",
+    "network": {
+      "domains": [
+        "http://127.0.0.1:7777",
+        "ws://127.0.0.1:7777",
+        "http://127.0.0.1:7778",
+        "http://localhost:7777",
+        "ws://localhost:7777",
+        "http://localhost:7778"
+      ]
+    }
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "defaultProfile": "auto",
+  "autoThresholds": {
+    "rtx_8gb_min_free_vram_mb": 2000,
+    "low_vram_min_free_vram_mb": 850,
+    "min_free_ram_mb": 1800
+  },
+  "profiles": {
+    "rtx_8gb": {
+      "label": "RTX 8GB+ (CUDA + NVENC)",
+      "device": "cuda",
+      "onnxProviders": ["CUDAExecutionProvider", "CPUExecutionProvider"],
+      "whisperComputeType": "int8_float16",
+      "whisperDefaultModel": "small",
+      "rvmDownsample1080p": 0.35,
+      "rvmDownsample4k": 0.2,
+      "objectSegModel": "isnet-general-use.onnx",
+      "ffmpegVideoEncoder": "h264_nvenc",
+      "gpuConcurrency": 1,
+      "cpuConcurrency": 2
+    },
+    "low_vram": {
+      "label": "Low VRAM (4-6GB / Premiere em uso intenso)",
+      "device": "cuda_light",
+      "onnxProviders": ["CUDAExecutionProvider", "CPUExecutionProvider"],
+      "whisperComputeType": "int8",
+      "whisperDefaultModel": "base",
+      "rvmDownsample1080p": 0.25,
+      "rvmDownsample4k": 0.125,
+      "objectSegModel": "u2netp.onnx",
+      "ffmpegVideoEncoder": "h264_nvenc",
+      "gpuConcurrency": 1,
+      "cpuConcurrency": 2
+    },
+    "cpu_only": {
+      "label": "CPU Only (Sem GPU dedicada / Economia total de VRAM)",
+      "device": "cpu",
+      "onnxProviders": ["CPUExecutionProvider"],
+      "whisperComputeType": "int8",
+      "whisperDefaultModel": "base",
+      "rvmDownsample1080p": 0.25,
+      "rvmDownsample4k": 0.125,
+      "objectSegModel": "u2netp.onnx",
+      "ffmpegVideoEncoder": "libx264",
+      "gpuConcurrency": 1,
+      "cpuConcurrency": 2
+    }
+  }
+}

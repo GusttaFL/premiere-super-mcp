@@ -1,0 +1,20 @@
+[project]
+name = "premiere-super-local-worker"
+version = "1.0.0"
+description = "Lightweight on-demand GPU/CPU media & AI worker for Premiere Super MCP (zero idle VRAM)"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+  "faster-whisper>=1.1.1",
+  "onnxruntime-gpu>=1.20.1",
+  "nvidia-cublas-cu12>=12.4.0",
+  "nvidia-cudnn-cu12>=9.1.0",
+  "nvidia-cublas>=13.0.0",
+  "nvidia-cudnn-cu13>=9.1.0",
+  "nvidia-cuda-runtime>=13.0.0",
+  "nvidia-cufft>=11.0.0",
+  "nvidia-curand>=10.3.0",
+  "opencv-python-headless>=4.10.0",
+  "numpy>=1.26.4,<2.3.0",
+  "scipy>=1.13.0",
+  "huggingface-hub>=0.27.0",
+]
