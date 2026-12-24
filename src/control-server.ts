@@ -49,32 +49,56 @@ function rejectEarly(req: IncomingMessage, res: ServerResponse, status: number, 
   writeJson(res, status, { ok: false, error: errorMsg });
 }
 
-function writeJson(res: ServerResponse, status: number, body: unknown): void {
+class PayloadTooLargeError extends Error {
+  readonly statusCode = 413;
+  constructor(message = "Payload exceeds 64 KiB limit") {
+    super(message);
+    this.name = "PayloadTooLargeError";
+  }
+}
+
+function writeJson(res: ServerResponse, status: number, body: unknown, closeConnection = false): void {
   if (res.headersSent) return;
-  res.writeHead(status, {
+  const headers: Record<string, string> = {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
-  });
+  };
+  if (closeConnection || status === 413) {
+    headers["Connection"] = "close";
+  }
+  res.writeHead(status, headers);
   res.end(JSON.stringify(body));
+}
+
+function parseErrorStatus(err: unknown): number {
+  return err instanceof PayloadTooLargeError ? 413 : 400;
 }
 
 function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
-    let raw = "";
+    const MAX_BYTES = 64 * 1024;
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
     let rejected = false;
-    req.setEncoding("utf8");
-    req.on("data", (chunk: string) => {
+
+    req.on("data", (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+      totalBytes += buf.byteLength;
       if (rejected) return;
-      raw += chunk;
-      if (raw.length > 64 * 1024) {
+      if (totalBytes > MAX_BYTES) {
         rejected = true;
-        reject(new Error("Payload exceeds 64 KiB limit"));
-        req.destroy();
+        chunks.length = 0;
+        // Keep draining briefly instead of destroying the socket immediately so HTTP 413 is delivered cleanly
+        req.resume();
+        reject(new PayloadTooLargeError());
+        return;
       }
+      chunks.push(buf);
     });
     req.on("end", () => {
       if (rejected) return;
+      const raw = Buffer.concat(chunks).toString("utf8");
       if (!raw.trim()) return resolve({});
       try {
         const parsed = JSON.parse(raw);
@@ -169,7 +193,7 @@ export async function startLocalPanelControlServer(opts: {
         try {
           body = await readJsonBody(req);
         } catch (parseErr) {
-          writeJson(res, 400, { ok: false, error: (parseErr as Error).message });
+          writeJson(res, parseErrorStatus(parseErr), { ok: false, error: (parseErr as Error).message });
           return;
         }
 
@@ -214,7 +238,7 @@ export async function startLocalPanelControlServer(opts: {
         try {
           body = await readJsonBody(req);
         } catch (parseErr) {
-          writeJson(res, 400, { ok: false, error: (parseErr as Error).message });
+          writeJson(res, parseErrorStatus(parseErr), { ok: false, error: (parseErr as Error).message });
           return;
         }
         const cancelled = typeof body.jobId === "string" ? opts.queue.cancel(body.jobId) : false;
@@ -227,7 +251,7 @@ export async function startLocalPanelControlServer(opts: {
         try {
           body = await readJsonBody(req);
         } catch (parseErr) {
-          writeJson(res, 400, { ok: false, error: (parseErr as Error).message });
+          writeJson(res, parseErrorStatus(parseErr), { ok: false, error: (parseErr as Error).message });
           return;
         }
         const targetMap: Record<string, string> = {

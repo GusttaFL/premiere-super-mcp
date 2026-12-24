@@ -196,7 +196,7 @@ def probe_video_stream(media_path: str) -> Tuple[int, int, float, float]:
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=width,height,r_frame_rate,avg_frame_rate,duration:format=duration",
+        "stream=width,height,r_frame_rate,avg_frame_rate,duration:stream_tags=rotate:stream_side_data=rotation:format=duration",
         "-of",
         "json",
         "-i",
@@ -210,6 +210,16 @@ def probe_video_stream(media_path: str) -> Tuple[int, int, float, float]:
     st = streams[0]
     w = int(_safe_float(st.get("width")) or 1920)
     h = int(_safe_float(st.get("height")) or 1080)
+    # Match FFmpeg's automatic display-matrix / tag rotation on decoded frames (e.g. vertical iPhone .MOV/-90°)
+    rot_raw = (st.get("tags") or {}).get("rotate")
+    if rot_raw is None:
+        for sd in st.get("side_data_list") or []:
+            if isinstance(sd, dict) and sd.get("rotation") is not None:
+                rot_raw = sd.get("rotation")
+                break
+    rot_val = _safe_float(rot_raw)
+    if rot_val is not None and abs(int(round(rot_val))) % 360 in (90, 270):
+        w, h = h, w
     fps = _parse_frame_rate(st.get("r_frame_rate")) or _parse_frame_rate(st.get("avg_frame_rate")) or 30.0
     dur = _safe_float(st.get("duration"))
     if dur is None or dur <= 0.0:
@@ -313,11 +323,11 @@ def task_ai_mask(req: Dict[str, Any]) -> Dict[str, Any]:
     proc_w, proc_h = orig_w, orig_h
     if max(orig_w, orig_h) > 1920:
         scale = 1920.0 / float(max(orig_w, orig_h))
-        proc_w = int(round(orig_w * scale / 2.0) * 2)
-        proc_h = int(round(orig_h * scale / 2.0) * 2)
+        proc_w = max(2, int(round(orig_w * scale / 2.0) * 2))
+        proc_h = max(2, int(round(orig_h * scale / 2.0) * 2))
     else:
-        proc_w = (orig_w // 2) * 2
-        proc_h = (orig_h // 2) * 2
+        proc_w = max(2, (orig_w // 2) * 2)
+        proc_h = max(2, (orig_h // 2) * 2)
 
     fps = float(args.get("fps") or src_fps or 30.0)
     total_frames = max(1, int(round(clip_dur * fps)))
@@ -366,6 +376,9 @@ def task_ai_mask(req: Dict[str, Any]) -> Dict[str, Any]:
     ]
 
     preferred_enc = str(profile.get("ffmpegVideoEncoder") or "libx264")
+    # NVENC enforces a minimum frame size (~256x144 on modern GPUs); fall back to libx264 for tiny clips
+    if preferred_enc == "h264_nvenc" and (proc_w < 256 or proc_h < 144):
+        preferred_enc = "libx264"
 
     def open_encoder(enc_name: str):
         enc_args = (
@@ -511,6 +524,8 @@ def task_ai_mask(req: Dict[str, Any]) -> Dict[str, Any]:
 
     return {
         "mattePath": str(out_path),
+        "width": proc_w,
+        "height": proc_h,
         "framesProcessed": frames_done,
         "fps": round(fps, 3),
         "providerUsed": active_provider,
@@ -666,8 +681,9 @@ def task_face_reframe(req: Dict[str, Any]) -> Dict[str, Any]:
     else:
         recommended_scale = round(max(100.0, math.sqrt(max(1.0, src_ratio / tgt_ratio)) * 100.0 * 1.02), 1)
 
-    det_w = 640
-    det_h = max(180, int(round(orig_h * (640.0 / orig_w) / 2.0) * 2))
+    det_scale = 640.0 / float(max(orig_w, orig_h))
+    det_w = max(64, int(round(orig_w * det_scale / 2.0) * 2))
+    det_h = max(64, int(round(orig_h * det_scale / 2.0) * 2))
     yunet_path = ws / "models" / "face_detection_yunet_2023mar.onnx"
     if not yunet_path.exists():
         raise RuntimeError("Modelo face_detection_yunet_2023mar.onnx não encontrado.")
@@ -737,6 +753,8 @@ def task_face_reframe(req: Dict[str, Any]) -> Dict[str, Any]:
             "keyframes": [{"timeOffsetSeconds": 0.0, "normX": 0.5, "normY": 0.5, "scale": recommended_scale}],
             "facesDetectedRatio": 0.0,
             "recommendedScale": recommended_scale,
+            "sourceWidth": orig_w,
+            "sourceHeight": orig_h,
         }
 
     def fill_missing(arr: List[Optional[float]], default_val: float) -> np.ndarray:
@@ -756,14 +774,24 @@ def task_face_reframe(req: Dict[str, Any]) -> Dict[str, Any]:
             y_arr = savgol_filter(y_arr, win, 2)
 
     # Deadzone filter + convert subject position to Premiere normalized Motion Position
-    # To shift a subject at cx to frame center 0.5, Motion Position X shifts inversely around 0.5
+    # Clamping strictly to [1 - half, half] guarantees zero black bars across all aspect ratios & scales.
+    scale_factor = recommended_scale / 100.0
+    if seq_w is not None and seq_w > 0 and seq_h is not None and seq_h > 0:
+        half_w = 0.5 * (float(orig_w) * scale_factor) / seq_w
+        half_h = 0.5 * (float(orig_h) * scale_factor) / seq_h
+    else:
+        half_w = 0.5 * (src_ratio / tgt_ratio) if src_ratio > tgt_ratio else 0.5
+        half_h = 0.5 * (tgt_ratio / src_ratio) if tgt_ratio > src_ratio else 0.5
+
     keyframes: List[Dict[str, Any]] = []
     last_kx: Optional[float] = None
     last_ky: Optional[float] = None
     for i in range(n):
         t_off = round(i / sample_fps, 3)
-        motion_x = float(np.clip(1.0 - x_arr[i], 0.2, 0.8))
-        motion_y = float(np.clip(1.0 - y_arr[i] - headroom_bias, 0.25, 0.75))
+        raw_x = 0.5 + (0.5 - float(x_arr[i])) * (2.0 * half_w)
+        raw_y = 0.5 + (0.5 - float(y_arr[i]) - headroom_bias) * (2.0 * half_h)
+        motion_x = float(np.clip(raw_x, 1.0 - half_w, half_w)) if half_w >= 0.5 else 0.5
+        motion_y = float(np.clip(raw_y, 1.0 - half_h, half_h)) if half_h >= 0.5 else 0.5
         if last_kx is None or abs(motion_x - last_kx) > 0.022 or abs(motion_y - last_ky) > 0.022 or i == n - 1:
             keyframes.append(
                 {
@@ -779,6 +807,8 @@ def task_face_reframe(req: Dict[str, Any]) -> Dict[str, Any]:
         "keyframes": keyframes,
         "facesDetectedRatio": round(detected_count / float(n), 3),
         "recommendedScale": recommended_scale,
+        "sourceWidth": orig_w,
+        "sourceHeight": orig_h,
     }
 
 
@@ -1047,7 +1077,10 @@ def task_ffmpeg_retime(req: Dict[str, Any]) -> Dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_file = out_dir / f"retime_{speed:.2f}x_{int(time.time())}.mp4"
 
+    orig_w, orig_h, _, _ = probe_video_stream(media_path)
     v_filters = [f"setpts={1.0 / speed:.6f}*PTS"]
+    if orig_w % 2 != 0 or orig_h % 2 != 0:
+        v_filters.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
     if reverse:
         v_filters.insert(0, "reverse")
 
@@ -1075,6 +1108,8 @@ def task_ffmpeg_retime(req: Dict[str, Any]) -> Dict[str, Any]:
         audio_args = ["-an"]
 
     enc = str(profile.get("ffmpegVideoEncoder") or "libx264")
+    if enc == "h264_nvenc" and (orig_w < 256 or orig_h < 144):
+        enc = "libx264"
     enc_flags = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "18"] if enc == "h264_nvenc" else ["-c:v", "libx264", "-preset", "fast", "-crf", "17"]
 
     cmd = [

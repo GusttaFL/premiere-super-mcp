@@ -291,10 +291,18 @@ export async function importMatteAndApplyTrackMatteKey(
   clip: ResolvedTimelineClip,
   matteFilePath: string,
   invertMatte = false,
+  matteDims?: { width?: number; height?: number },
 ): Promise<Record<string, unknown>> {
   const pathEsc = escapeForExtendScript(matteFilePath);
   const clipNodeEsc = escapeForExtendScript(clip.nodeId);
   const targetMatteTrack = clip.videoTrackIndex + 1;
+  const matteW = matteDims?.width && matteDims.width > 0 ? Math.round(matteDims.width) : 0;
+  const matteH = matteDims?.height && matteDims.height > 0 ? Math.round(matteDims.height) : 0;
+  const needsUpscale =
+    matteW > 0 && matteH > 0 && (clip.frameWidth > matteW || clip.frameHeight > matteH);
+  const matteScalePct = needsUpscale
+    ? Math.round(Math.max(clip.frameWidth / matteW, clip.frameHeight / matteH) * 10000) / 100
+    : 0;
 
   const res = await sendCommand(
     buildScript(`
@@ -333,17 +341,72 @@ export async function importMatteAndApplyTrackMatteKey(
       }
       if (!matteItem) return __error("Falha ao importar o arquivo Alpha Matte no Premiere.");
 
-      // Ensure track above exists — never overwrite the original clip's own track!
-      var matteTrackIdx = ${targetMatteTrack};
-      if (matteTrackIdx >= seq.videoTracks.numTracks && qeSeq && typeof qeSeq.addTracks === "function") {
-        qeSeq.addTracks(1, seq.videoTracks.numTracks, 0, 0);
+      // Find first unlocked video track above the clip with no overlapping clips (never overwrite existing B-roll/titles!)
+      var matteTrackIdx = -1;
+      var tlStart = ${clip.timelineStartSeconds};
+      var tlEnd = ${clip.timelineEndSeconds};
+      for (var vt = ${targetMatteTrack}; vt < seq.videoTracks.numTracks; vt++) {
+        var candTrack = seq.videoTracks[vt];
+        if (!candTrack) continue;
+        var locked = false;
+        try { locked = typeof candTrack.isLocked === "function" ? !!candTrack.isLocked() : false; } catch (le) {}
+        if (locked) continue;
+        var overlaps = false;
+        for (var cc = 0; cc < candTrack.clips.numItems; cc++) {
+          var ec = candTrack.clips[cc];
+          var ecS = __ticksToSeconds(ec.start.ticks);
+          var ecE = __ticksToSeconds(ec.end.ticks);
+          if (ecS < tlEnd - 0.001 && ecE > tlStart + 0.001) {
+            overlaps = true;
+            break;
+          }
+        }
+        if (!overlaps) {
+          matteTrackIdx = vt;
+          break;
+        }
       }
-      if (matteTrackIdx >= seq.videoTracks.numTracks) {
-        return __error("Crie uma faixa de vídeo acima do clipe para receber o Alpha Matte (o Premiere não criou a faixa automaticamente).");
+      if (matteTrackIdx < 0) {
+        var beforeTrackCount = seq.videoTracks.numTracks;
+        if (qeSeq && typeof qeSeq.addTracks === "function") {
+          qeSeq.addTracks(1, beforeTrackCount, 0, 0);
+        }
+        if (seq.videoTracks.numTracks > beforeTrackCount) {
+          matteTrackIdx = seq.videoTracks.numTracks - 1;
+        } else {
+          return __error("Crie uma faixa de vídeo livre acima do clipe para receber o Alpha Matte.");
+        }
       }
 
       var matteTrack = seq.videoTracks[matteTrackIdx];
-      matteTrack.overwriteClip(matteItem, ${clip.timelineStartSeconds});
+      matteTrack.overwriteClip(matteItem, tlStart);
+
+      // If sequence is larger than the capped matte (e.g. 4K timeline with 1080p matte), scale matte up to cover frame
+      var matteScaledTo = null;
+      if (${matteScalePct} > 0) {
+        for (var mc = 0; mc < matteTrack.clips.numItems; mc++) {
+          var mClip = matteTrack.clips[mc];
+          if (Math.abs(__ticksToSeconds(mClip.start.ticks) - tlStart) < 0.05 && mClip.components) {
+            for (var mk = 0; mk < mClip.components.numItems; mk++) {
+              var mComp = mClip.components[mk];
+              var mMn = String(mComp.matchName || "");
+              var mDn = String(mComp.displayName || "").toLowerCase();
+              if (mMn.indexOf("Motion") !== -1 || mDn === "motion" || mDn === "movimento") {
+                for (var mp = 0; mp < mComp.properties.numItems; mp++) {
+                  var mProp = mComp.properties[mp];
+                  var mPn = String(mProp.displayName || "").toLowerCase();
+                  if (mp === 1 || mPn === "scale" || mPn === "escala") {
+                    try { mProp.setValue(${matteScalePct}, true); matteScaledTo = ${matteScalePct}; } catch (se) {}
+                    break;
+                  }
+                }
+                break;
+              }
+            }
+            break;
+          }
+        }
+      }
 
       // Locate original clip by nodeId & apply Track Matte Key via QE matching start.ticks
       var origClip = null;
@@ -406,6 +469,7 @@ export async function importMatteAndApplyTrackMatteKey(
       return __result({
         matteImportedItem: String(matteItem.name),
         mattePlacedOnVideoTrack: matteTrackIdx + 1,
+        matteScaledToPercent: matteScaledTo,
         targetClipVideoTrack: ${clip.videoTrackIndex + 1},
         trackMatteEffectApplied: effectApplied,
         trackMatteConfigured: effectConfigured,
@@ -465,11 +529,15 @@ export async function applyReframeKeyframesToClip(
       var applied = 0;
       for (var k = 0; k < kfs.length; k++) {
         var tSec = inSec + kfs[k].timeOffsetSeconds;
+        var tObj = new Time();
+        tObj.seconds = tSec;
         try {
-          posProp.addKey(tSec);
-          posProp.setValueAtKey(tSec, [kfs[k].normX, kfs[k].normY], true);
-          scaleProp.addKey(tSec);
-          scaleProp.setValueAtKey(tSec, kfs[k].scale, true);
+          try { posProp.addKey(tObj); } catch (pae) {}
+          try { posProp.setValueAtKey(tObj, [kfs[k].normX, kfs[k].normY], true); }
+          catch (pse) { posProp.setValueAtTime(tObj, [kfs[k].normX, kfs[k].normY], true); }
+          try { scaleProp.addKey(tObj); } catch (sae) {}
+          try { scaleProp.setValueAtKey(tObj, kfs[k].scale, true); }
+          catch (sse) { scaleProp.setValueAtTime(tObj, kfs[k].scale, true); }
           applied++;
         } catch (err) {}
       }

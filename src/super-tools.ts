@@ -456,6 +456,8 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
             mediaPath: safeClipMediaPath,
             language,
             whisperModel: cfg.whisperModel,
+            startSeconds: clip.sourceInSeconds,
+            endSeconds: clip.sourceOutSeconds,
             returnWordsInline: true,
           });
           words = localRes.words ?? [];
@@ -592,6 +594,8 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
 
         const maskJob = await ctx.queue.enqueue<{
           mattePath: string;
+          width?: number;
+          height?: number;
           framesProcessed: number;
           fps: number;
           providerUsed: string;
@@ -615,6 +619,7 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
             clip,
             maskJob.mattePath,
             args.invert,
+            { width: maskJob.width, height: maskJob.height },
           );
         }
 
@@ -785,7 +790,6 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
 
             // Remove original clip range (located by nodeId) & assemble kept source sub-ranges contiguously
             var vTrack = seq.videoTracks[${clip.videoTrackIndex}];
-            var aTrack = seq.audioTracks.numTracks > ${clip.videoTrackIndex} ? seq.audioTracks[${clip.videoTrackIndex}] : seq.audioTracks[0];
             var origClip = null;
             for (var vc = 0; vc < vTrack.clips.numItems; vc++) {
               if (String(vTrack.clips[vc].nodeId) === "${clipNodeEsc}") {
@@ -795,8 +799,12 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
             }
             if (!origClip) return __error("Clipe original não encontrado na faixa de vídeo para aplicar Auto-Cut.");
             origClip.remove(false, true);
-            // Also remove matching linked audio clip (same projectItem and start time) if present
-            if (aTrack) {
+
+            // Scan ALL audio tracks so linked audio on A2/A3/etc. is removed without touching external audio on A1
+            var linkedAudioTrackIdx = -1;
+            for (var at = 0; at < seq.audioTracks.numTracks; at++) {
+              var aTrack = seq.audioTracks[at];
+              if (!aTrack) continue;
               for (var a = aTrack.clips.numItems - 1; a >= 0; a--) {
                 var ac = aTrack.clips[a];
                 if (
@@ -805,28 +813,49 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
                   String(ac.projectItem.nodeId) === "${itemEsc}" &&
                   Math.abs(__ticksToSeconds(ac.start.ticks) - ${clip.timelineStartSeconds}) < 0.05
                 ) {
+                  if (linkedAudioTrackIdx < 0) linkedAudioTrackIdx = at;
                   try { ac.remove(false, true); } catch (e) {}
                 }
+              }
+            }
+
+            // Preserve & restore audio track targeting so overwriteClip does not clobber external audio tracks
+            var savedAudioTargets = [];
+            var canTarget = seq.audioTracks.numTracks > 0 && typeof seq.audioTracks[0].isTargeted === "function" && typeof seq.audioTracks[0].setTargeted === "function";
+            if (canTarget) {
+              for (var t = 0; t < seq.audioTracks.numTracks; t++) {
+                try { savedAudioTargets.push(!!seq.audioTracks[t].isTargeted()); } catch (te) { savedAudioTargets.push(true); }
+                try { seq.audioTracks[t].setTargeted(t === linkedAudioTrackIdx, true); } catch (te2) {}
               }
             }
 
             var segs = ${segmentsJson};
             var cursor = ${clip.timelineStartSeconds};
             var placed = 0;
-            for (var i = 0; i < segs.length; i++) {
-              var sIn = segs[i].sourceIn;
-              var sOut = segs[i].sourceOut;
-              if (sOut - sIn < 0.08) continue;
-              item.setInPoint(sIn, 4);
-              item.setOutPoint(sOut, 4);
-              vTrack.overwriteClip(item, cursor);
-              cursor += (sOut - sIn);
-              placed++;
+            try {
+              for (var i = 0; i < segs.length; i++) {
+                var sIn = segs[i].sourceIn;
+                var sOut = segs[i].sourceOut;
+                if (sOut - sIn < 0.08) continue;
+                // Set Out before In when advancing forward to prevent clamping against the previous segment's Out point
+                item.setOutPoint(sOut, 4);
+                item.setInPoint(sIn, 4);
+                vTrack.overwriteClip(item, cursor);
+                cursor += (sOut - sIn);
+                placed++;
+              }
+            } finally {
+              try { item.clearInPoint(); item.clearOutPoint(); } catch (ce) {}
+              if (canTarget) {
+                for (var t2 = 0; t2 < savedAudioTargets.length; t2++) {
+                  try { seq.audioTracks[t2].setTargeted(savedAudioTargets[t2], true); } catch (te3) {}
+                }
+              }
             }
-            try { item.clearInPoint(); item.clearOutPoint(); } catch (ce) {}
 
             return __result({
               backupSequenceCreated: backupName,
+              linkedAudioTrackIndex: linkedAudioTrackIdx,
               segmentsPlaced: placed,
               newEndSeconds: Math.round(cursor * 1000) / 1000
             });
@@ -895,6 +924,9 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
           throw new Error(clipProbe.error || "Não foi possível ler o clipe de diálogo.");
         }
         const dClip = clipProbe.data as { mediaPath: string; sourceIn: number; sourceOut: number; timelineStart: number };
+        if (!dClip.mediaPath) {
+          throw new Error("Clipe de diálogo não possui arquivo físico em disco.");
+        }
 
         const audioJob = await ctx.queue.enqueue<{
           integratedLufs: number;
@@ -917,6 +949,37 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
 
         const applyRes = await sendCommand(
           buildScript(`
+            function __findMainVolumeLevelProp(clip) {
+              if (!clip || !clip.components) return null;
+              for (var i = 0; i < clip.components.numItems; i++) {
+                var comp = clip.components[i];
+                var mn = String(comp.matchName || "").toLowerCase();
+                var dn = String(comp.displayName || "").toLowerCase();
+                // Explicitly exclude "Channel Volume" (which only adjusts L/R separately on stereo clips!)
+                if (dn.indexOf("channel") !== -1 || dn.indexOf("canal") !== -1 || mn.indexOf("channel") !== -1) continue;
+                var isMainVolume = (dn === "volume" || dn === "volumen" || mn.indexOf("internal volume") === 0 || mn === "audiovolume" || mn === "ae.adbe volume");
+                if (!isMainVolume) continue;
+                for (var p = 0; p < comp.properties.numItems; p++) {
+                  var prop = comp.properties[p];
+                  var pn = String(prop.displayName || "").toLowerCase();
+                  if (pn === "level" || pn === "nível" || pn === "nivel") return prop;
+                }
+                if (comp.properties.numItems > 1) return comp.properties[1];
+              }
+              return null;
+            }
+            function __makeTime(sec) {
+              var t = new Time();
+              t.seconds = sec;
+              return t;
+            }
+            function __setAudioKey(prop, sec, val) {
+              var t = __makeTime(sec);
+              try { prop.addKey(t); } catch (ae) {}
+              try { prop.setValueAtKey(t, val, 1); }
+              catch (se) { prop.setValueAtTime(t, val, 1); }
+            }
+
             var seq = app.project.activeSequence;
             if (!seq) return __error("Nenhuma sequência ativa.");
             if (${args.dialogue_audio_track_index} >= seq.audioTracks.numTracks) return __error("Faixa de áudio de diálogo inválida.");
@@ -925,18 +988,10 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
             var dClip = dTrack.clips[${args.dialogue_clip_index}];
             if (!dClip) return __error("Clipe de diálogo inválido.");
             var gainApplied = false;
-            for (var i = 0; i < dClip.components.numItems; i++) {
-              var comp = dClip.components[i];
-              if (String(comp.displayName).toLowerCase().indexOf("volume") !== -1) {
-                for (var p = 0; p < comp.properties.numItems; p++) {
-                  var prop = comp.properties[p];
-                  var pn = String(prop.displayName).toLowerCase();
-                  if (p === 1 || pn === "level" || pn === "nível" || pn === "nivel") {
-                    prop.setValue(${dialogueLevel}, true);
-                    gainApplied = true;
-                  }
-                }
-              }
+            var dLvl = __findMainVolumeLevelProp(dClip);
+            if (dLvl) {
+              dLvl.setValue(${dialogueLevel}, true);
+              gainApplied = true;
             }
 
             var duckKeyframes = 0;
@@ -947,29 +1002,27 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
                 var mc = mTrack.clips[c];
                 var mStart = __ticksToSeconds(mc.start.ticks);
                 var mEnd = __ticksToSeconds(mc.end.ticks);
+                var mDur = Math.max(0, mEnd - mStart);
                 var mIn = __ticksToSeconds(mc.inPoint.ticks);
-                var lvl = null;
-                for (var k = 0; k < mc.components.numItems; k++) {
-                  if (String(mc.components[k].displayName).toLowerCase().indexOf("volume") !== -1) {
-                    lvl = mc.components[k].properties[1];
-                  }
-                }
+                var lvl = __findMainVolumeLevelProp(mc);
                 if (!lvl) continue;
                 lvl.setTimeVarying(true);
                 for (var s = 0; s < intervals.length; s++) {
                   var tlA = ${dClip.timelineStart} + (intervals[s].start - ${dClip.sourceIn});
                   var tlB = ${dClip.timelineStart} + (intervals[s].end - ${dClip.sourceIn});
                   if (tlB <= mStart || tlA >= mEnd) continue;
-                  var k1 = mIn + Math.max(0, tlA - mStart - 0.18);
-                  var k2 = mIn + Math.max(0, tlA - mStart);
-                  var k3 = mIn + Math.min(mEnd - mStart, tlB - mStart);
-                  var k4 = mIn + Math.min(mEnd - mStart, tlB - mStart + 0.25);
+                  var relStart = Math.max(0, tlA - mStart);
+                  var relEnd = Math.min(mDur, tlB - mStart);
+                  if (relEnd - relStart < 0.02) continue;
+                  var k1 = mIn + Math.max(0, relStart - 0.18);
+                  var k2 = mIn + relStart;
+                  var k3 = mIn + relEnd;
+                  var k4 = mIn + Math.min(mDur, relEnd + 0.25);
                   try {
-                    lvl.addKey(k1); lvl.setValueAtKey(k1, ${musicBaseLevel}, true);
-                    lvl.addKey(k2); lvl.setValueAtKey(k2, ${musicDuckLevel}, true);
-                    lvl.addKey(k3); lvl.setValueAtKey(k3, ${musicDuckLevel}, true);
-                    lvl.addKey(k4); lvl.setValueAtKey(k4, ${musicBaseLevel}, true);
-                    duckKeyframes += 4;
+                    if (k2 - k1 >= 0.02) { __setAudioKey(lvl, k1, ${musicBaseLevel}); duckKeyframes++; }
+                    __setAudioKey(lvl, k2, ${musicDuckLevel}); duckKeyframes++;
+                    if (k3 - k2 >= 0.02) { __setAudioKey(lvl, k3, ${musicDuckLevel}); duckKeyframes++; }
+                    if (k4 - k3 >= 0.02) { __setAudioKey(lvl, k4, ${musicBaseLevel}); duckKeyframes++; }
                   } catch (ke) {}
                 }
               }
@@ -1017,9 +1070,11 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
           buildScript(`
             var seq = app.project.activeSequence;
             if (!seq) return __error("Nenhuma sequência ativa.");
+            if (${args.audio_track_index} >= seq.audioTracks.numTracks) return __error("Faixa de áudio inválida.");
             var tr = seq.audioTracks[${args.audio_track_index}];
             if (!tr || ${args.clip_index} >= tr.clips.numItems) return __error("Clipe de música não encontrado na faixa indicada.");
             var cl = tr.clips[${args.clip_index}];
+            if (!cl || !cl.projectItem) return __error("Clipe de música sem arquivo de mídia associado.");
             return __result({
               mediaPath: String(cl.projectItem.getMediaPath()),
               sourceIn: __ticksToSeconds(cl.inPoint.ticks),
@@ -1049,6 +1104,7 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
           const mkRes = await sendCommand(
             buildScript(`
               var seq = app.project.activeSequence;
+              if (!seq) return __error("Nenhuma sequência ativa.");
               var beats = ${beatsJson};
               var count = 0;
               for (var i = 0; i < beats.length; i++) {
@@ -1059,6 +1115,9 @@ export function registerSuperTools(server: McpServer, ctx: SuperToolsContext): v
             `),
             ctx.bridgeOptions,
           );
+          if (!mkRes.success) {
+            throw new Error(mkRes.error || "Falha ao gravar marcadores de batida.");
+          }
           markersAdded = Number((mkRes.data as { markersCreated?: number })?.markersCreated ?? 0);
         }
 

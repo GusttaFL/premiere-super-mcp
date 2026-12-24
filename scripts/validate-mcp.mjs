@@ -173,7 +173,20 @@ function runValidation() {
         body: JSON.stringify({ activeClientProfile: "../../Windows/win" }),
       });
 
-      // 7. Legitimate authenticated CEP request after malformed JSON -> must return 200 (server alive!)
+      // 7. Oversized JSON POST /config (>64 KiB) with valid token -> must return HTTP 413 (not ECONNRESET)
+      const tOversized = await rawHttpRequest({
+        port,
+        method: "POST",
+        pathName: "/config",
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          "Content-Type": "application/json",
+          "X-Super-Control-Token": token,
+        },
+        body: JSON.stringify({ pad: "A".repeat(80 * 1024) }),
+      });
+
+      // 8. Legitimate authenticated CEP request after malformed/oversized JSON -> must return 200 (server alive!)
       const t7 = await rawHttpRequest({
         port,
         method: "GET",
@@ -236,6 +249,7 @@ function runValidation() {
         unauthPostConfigBlocked: t4a.status === 401,
         unauthPostOpenFolderBlocked: t4b.status === 401,
         malformedJsonHandledGracefully: t5.status === 400,
+        oversizedBodyReturns413: tOversized.status === 413,
         pathTraversalProfileRejected: t6.status === 400,
         legitimateCepStatusAlive: t7.status === 200,
         ffmpegUrlBlockedNodeAndPython: nodeUrlBlocked && pyUrlBlocked,
@@ -288,6 +302,32 @@ function runValidation() {
           windowsHide: true,
         }).status === 0;
 
+      // 16. Rotated vertical video (-90°) probe returns swapped portrait dimensions (w < h)
+      let rotatedPortraitDetected = false;
+      const rotMp4 = path.join(os.tmpdir(), `supermcp_rot_${process.pid}.mp4`);
+      try {
+        const ffGen = spawnSync(
+          "ffmpeg",
+          ["-y", "-hide_banner", "-loglevel", "error", "-display_rotation", "90", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30", "-t", "0.5", "-pix_fmt", "yuv420p", "-c:v", "libx264", rotMp4],
+          { windowsHide: true },
+        );
+        if (ffGen.status === 0) {
+          const workerDir = path.resolve(__dirname, "..", "local-worker").replace(/\\/g, "/");
+          const safeRot = rotMp4.replace(/\\/g, "/");
+          const probePy = spawnSync(
+            pyExe,
+            ["-c", `import sys, json; sys.path.insert(0, '${workerDir}'); import worker; print(json.dumps(worker.probe_video_stream('${safeRot}')))`],
+            { encoding: "utf8", windowsHide: true },
+          );
+          if (probePy.status === 0) {
+            const [pw, ph] = JSON.parse(probePy.stdout.trim());
+            rotatedPortraitDetected = pw === 360 && ph === 640;
+          }
+        }
+      } finally {
+        try { unlinkSync(rotMp4); } catch {}
+      }
+
       const functionalChecks = {
         premiereVolumeScaleCorrect,
         bridgeConfigNoRedundantRewrite,
@@ -296,6 +336,7 @@ function runValidation() {
         uxpSyntaxOk,
         pyCompileOk,
         cepSyntaxOk,
+        rotatedPortraitDetected,
       };
 
       const allSecurityPassed = Object.values(securityChecks).every(Boolean);
